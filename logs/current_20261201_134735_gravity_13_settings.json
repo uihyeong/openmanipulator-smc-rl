@@ -1,0 +1,86 @@
+{
+ "args": {
+  "mode": "gravity",
+  "joints": "13",
+  "duration": 20.0,
+  "period": 0.01,
+  "limit_ma": 250.0,
+  "kt": 1.8,
+  "scale": 1.0,
+  "sign": "1,1,1,1",
+  "payload": 0.0,
+  "scale_end": 0.3,
+  "hold": 2.0,
+  "ramp": 0.0,
+  "pos_guard": 0.1,
+  "vel_guard": 2.0,
+  "start": "0,0,0,0",
+  "move_speed": 0.3,
+  "release": false,
+  "yes": true
+ },
+ "original": {
+  "11": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1,
+   "return_delay": 0,
+   "profile_accel": 50,
+   "profile_velocity": 200
+  },
+  "12": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1,
+   "return_delay": 0,
+   "profile_accel": 50,
+   "profile_velocity": 200
+  },
+  "13": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1,
+   "return_delay": 0,
+   "profile_accel": 50,
+   "profile_velocity": 200
+  },
+  "14": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1,
+   "return_delay": 0,
+   "profile_accel": 50,
+   "profile_velocity": 200
+  },
+  "15": {
+   "operating_mode": 5,
+   "current_limit": 1193,
+   "torque_enable": 0,
+   "return_delay": 0,
+   "profile_accel": 0,
+   "profile_velocity": 0
+  }
+ },
+ "latency_timer": "1",
+ "reason": "\uc548\uc804\uc7a5\uce58: ID 13 \uc704\uce58 \ubcc0\ud654 +6.1\u00b0 (\ud55c\uacc4 5.7\u00b0) \ub610\ub294 \uc18d\ub3c4 +0.70 rad/s, t=12.29 s, \ubc30\uc728 0.600, \ubaa9\ud45c \uc804\ub958 -118.4 mA",
+ "loop_dt_ms": {
+  "n": 1229,
+  "mean": 9.999999351505087,
+  "min": 9.999149000577745,
+  "p50": 9.999998999774107,
+  "p99": 10.000208998462767,
+  "max": 10.000848998970469,
+  "over10": 45.077298616761595,
+  "over11": 0.0
+ },
+ "comm_ms": {
+  "n": 1230,
+  "mean": 6.406164844694895,
+  "min": 6.138696999187232,
+  "p50": 6.248036999750184,
+  "p99": 7.480923999537481,
+  "max": 7.497074000639259,
+  "over10": 0.0,
+  "over11": 0.0
+ }
+}

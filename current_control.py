@@ -210,7 +210,11 @@ def main():
     ap.add_argument('--scale', type=float, default=1.0, help='중력 보상 배율 (처음엔 0.5 정도)')
     ap.add_argument('--sign', default='1,1,1,1', help='joint1~4 방향 부호 (URDF 대비)')
     ap.add_argument('--payload', type=float, default=0.0, help='집게 끝 물체 질량 [kg]')
-    ap.add_argument('--ramp', type=float, default=1.0, help='목표 전류를 0에서 올리는 시간 [s]')
+    ap.add_argument('--scale-end', type=float, default=None,
+                    help='주면 --hold 초 동안 --scale 을 유지한 뒤 끝날 때까지 이 배율로 천천히 바꾼다 (균형점 찾기)')
+    ap.add_argument('--hold', type=float, default=1.0, help='--scale-end 를 쓸 때 처음 배율을 유지하는 시간 [s]')
+    ap.add_argument('--ramp', type=float, default=0.0,
+                    help='목표 전류를 0에서 올리는 시간 [s]. 0 이면 전환 순간부터 계산 전류를 준다')
     ap.add_argument('--pos-guard', type=float, default=0.5, help='시작 위치에서 이만큼 [rad] 벗어나면 중단')
     ap.add_argument('--vel-guard', type=float, default=2.0, help='속도가 이보다 [rad/s] 크면 중단')
     ap.add_argument('--start', default='', help='전류 제어 전에 위치 제어로 옮길 자세 joint1~4 [rad], 예: 0,0,0,0')
@@ -232,6 +236,16 @@ def main():
         sys.exit('--start 는 4개')
     if not (0 < a.move_speed <= 0.5):
         sys.exit('--move-speed 는 0.5 rad/s 이하')
+    for s in (a.scale, a.scale_end):
+        if s is not None and not (0 <= s <= 2.0):
+            sys.exit('--scale, --scale-end 는 0~2')
+    if a.scale_end is not None and a.hold >= a.duration:
+        sys.exit('--hold 는 --duration 보다 짧아야 한다')
+
+    def scale_at(t):
+        if a.scale_end is None or t <= a.hold:
+            return a.scale
+        return a.scale + (a.scale_end - a.scale) * min(1.0, (t - a.hold) / (a.duration - a.hold))
 
     if ros_driver_running():
         sys.exit('ros2_control_node(hardware.launch.py)가 실행 중이다. 먼저 끈다.')
@@ -300,13 +314,23 @@ def main():
             moved = True
             move_pose(bus, start, a.move_speed)
             time.sleep(0.5)
-        # 3. 전류 제어로 전환
-        for i in active:
+        # 3. 전류 제어로 전환. --ramp 0 이면 토크를 켜기 전에 Goal Current 를 계산 전류로 써 둬서
+        #    전환하는 순간부터 중력을 버틴다 (0에서 올리면 그동안 팔이 먼저 처짐)
+        q_now = read_q(bus)
+        if a.mode == 'gravity' and a.ramp <= 0:
+            init_ma = gravity_current_ma(q_now, a.kt, scale_at(0.0), sign, a.payload)
+        else:
+            init_ma = [0.0] * 4
+        for k, i in enumerate(ARM_IDS):
+            if i not in active:
+                continue
+            init_raw = max(-limit_raw, min(limit_raw, ma_to_raw(init_ma[k])))
+            print(f'  ID {i} 전류 제어 시작값 {init_raw * CURRENT_UNIT_MA:+.1f} mA')
             bus.write(i, ADDR_TORQUE_ENABLE, 1, 0)
             switched.append(i)
             bus.write(i, ADDR_OPERATING_MODE, 1, MODE_CURRENT)
             bus.write(i, ADDR_CURRENT_LIMIT, 2, limit_raw)
-            bus.write(i, ADDR_GOAL_CURRENT, 2, 0)
+            bus.write(i, ADDR_GOAL_CURRENT, 2, init_raw)
             bus.write(i, ADDR_TORQUE_ENABLE, 1, 1)
 
         gsr = GroupSyncRead(bus.port, bus.pk, ADDR_PRESENT_CURRENT, READ_LEN)
@@ -353,8 +377,9 @@ def main():
             if q_start is None:
                 q_start = list(q)
 
+            scale = scale_at(t)
             if a.mode == 'gravity':
-                target_ma = gravity_current_ma(q, a.kt, a.scale, sign, a.payload)
+                target_ma = gravity_current_ma(q, a.kt, scale, sign, a.payload)
             else:
                 target_ma = [0.0] * 4
             ramp = min(1.0, t / a.ramp) if a.ramp > 0 else 1.0
@@ -371,13 +396,16 @@ def main():
             rows.append([f'{t:.5f}', f'{dt:.3f}'] + [f'{x:.5f}' for x in q] + [f'{x:.4f}' for x in vel]
                         + [f'{x * CURRENT_UNIT_MA:.1f}' for x in cur]
                         + [f'{x * CURRENT_UNIT_MA:.1f}' for x in goal_raw]
-                        + [f'{x:.1f}' for x in target_ma])
+                        + [f'{x:.1f}' for x in target_ma] + [f'{scale:.4f}'])
 
             # 안전장치 (전류 제어 관절만)
-            bad = [ARM_IDS[k] for k in range(4) if ARM_IDS[k] in active and
+            bad = [k for k in range(4) if ARM_IDS[k] in active and
                    (abs(q[k] - q_start[k]) > a.pos_guard or abs(vel[k]) > a.vel_guard)]
             if bad:
-                reason = f'안전장치: ID {bad} 위치 변화 > {a.pos_guard} rad 또는 속도 > {a.vel_guard} rad/s'
+                k = bad[0]
+                reason = (f'안전장치: ID {ARM_IDS[k]} 위치 변화 {math.degrees(q[k] - q_start[k]):+.1f}° '
+                          f'(한계 {math.degrees(a.pos_guard):.1f}°) 또는 속도 {vel[k]:+.2f} rad/s, '
+                          f't={t:.2f} s, 배율 {scale:.3f}, 목표 전류 {goal_raw[k] * CURRENT_UNIT_MA:+.1f} mA')
                 break
     except KeyboardInterrupt:
         reason = 'Ctrl-C'
@@ -407,7 +435,7 @@ def main():
 
     header = (['t', 'dt_ms'] + [f'q{j}' for j in range(1, 5)] + [f'dq{j}' for j in range(1, 5)]
               + [f'I{j}_mA' for j in range(1, 5)] + [f'goal{j}_mA' for j in range(1, 5)]
-              + [f'target{j}_mA' for j in range(1, 5)])
+              + [f'target{j}_mA' for j in range(1, 5)] + ['scale'])
     with open(base + '.csv', 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(header)
