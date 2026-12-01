@@ -10,7 +10,7 @@
 안전장치
   - 시작 위치에서 바로 PID를 건다(이 스크립트는 위치 제어 이동을 하지 않는다). 자세 맞추기는 current_control.py --move.
   - 전환 순간 Goal Current 를 중력 보상 전류로 미리 써 둔다(처짐 방지).
-  - 추종 오차 > --err-guard, 속도 > --vel-guard, 관절 한계 근처면 즉시 위치 제어로 그 자리를 붙잡고 끝낸다.
+  - 추종 오차 > --err-guard, 속도 > --vel-guard, 목표 속도와의 차이 > --vel-err-guard, 관절 한계 근처면 즉시 위치 제어로 그 자리를 붙잡고 끝낸다.
   - 끝나도 자동으로 다른 자세로 움직이지 않는다. 토크도 켠 채로 둔다(끄기: current_control.py --release).
   - 적분 항은 --i-max [N·m]로 제한한다.
 """
@@ -64,14 +64,22 @@ def main():
     ap.add_argument('--i-max', type=float, default=0.2, help='적분 항 최대 [N·m]')
     ap.add_argument('--kt', type=float, default=1.5, help='토크/전류 변환값 [N·m/A] (9차 측정 약 1.5)')
     ap.add_argument('--no-gravity', action='store_true', help='중력 보상 끄기')
-    ap.add_argument('--limit-ma', type=float, default=450.0, help='전류 상한 [mA]')
+    ap.add_argument('--limit-ma', default='450', help='전류 상한 [mA]: 값 하나(모든 관절) 또는 joint1~4 쉼표 4개')
     ap.add_argument('--err-guard', type=float, default=0.15, help='추종 오차 한계 [rad] (넘으면 정지)')
-    ap.add_argument('--vel-guard', type=float, default=1.0, help='속도 한계 [rad/s] (넘으면 정지)')
+    ap.add_argument('--vel-guard', type=float, default=1.5, help='절대 속도 한계 [rad/s] (넘으면 정지, 원래 경로 최고 0.5의 3배)')
+    ap.add_argument('--vel-err-guard', type=float, default=0.8, help='목표 속도와 실제 속도 차이 한계 [rad/s] (넘으면 정지)')
+    ap.add_argument('--vel-filter', type=float, default=0.03,
+                    help='미분 항에 쓰는 속도의 저역 통과 시간 상수 [s] (0 이면 안 씀). 속도 값이 계단처럼 바뀌는 것을 부드럽게')
+    ap.add_argument('--gain-ramp', type=float, default=1.0,
+                    help='시작 후 이 시간 [s] 동안 비례·적분·미분 항을 0에서 서서히 키움 (중력 보상은 처음부터 전부)')
+    ap.add_argument('--no-ramp', default='12',
+                    help='게인을 처음부터 전부 주는 ID (쉼표). 기본 12: 위팔은 전환 순간 출렁임을 바로 잡아야 함')
     ap.add_argument('--period', type=float, default=0.01)
     ap.add_argument('--yes', action='store_true')
     a = ap.parse_args()
 
     active = [int(x) for x in a.joints.split(',') if x.strip()]
+    no_ramp = {int(x) for x in a.no_ramp.split(',') if x.strip()}
     if not active or any(i not in ARM_IDS for i in active):
         sys.exit('--joints 는 11~14 중에서')
     delta = floats(a.delta, 4, '--delta')
@@ -79,12 +87,15 @@ def main():
     for k, i in enumerate(ARM_IDS):
         if i not in active and delta[k] != 0:
             sys.exit(f'joint{k + 1} 은 PID 관절이 아니라 --delta 가 0이어야 한다')
-    if max(abs(x) for x in delta) > 0.6:
-        sys.exit('--delta 는 관절당 0.6 rad 이하 (처음엔 0.3 이하 권장)')
+    if max(abs(x) for x in delta) > 0.85:
+        sys.exit('--delta 는 관절당 0.85 rad 이하 (원래 경로 최대 0.8 rad)')
     if a.T and max(abs(x) for x in delta) / a.T * 1.875 > 0.5:
         sys.exit('최고 속도가 0.5 rad/s 를 넘는다. --T 를 늘린다')
-    if not (0 < a.limit_ma <= 700):
-        sys.exit('--limit-ma 는 0 초과 700 이하')
+    lim_ma = [float(x) for x in a.limit_ma.split(',')]
+    if len(lim_ma) == 1:
+        lim_ma = lim_ma * 4
+    if len(lim_ma) != 4 or not all(0 < x <= 700 for x in lim_ma):
+        sys.exit('--limit-ma 는 값 1개 또는 4개, 각각 0 초과 700 이하')
     if max(kp) > 20 or max(ki) > 20 or max(kd) > 1:
         sys.exit('게인이 너무 크다 (Kp, Ki ≤ 20, Kd ≤ 1)')
     if ros_driver_running():
@@ -126,45 +137,51 @@ def main():
             vd.append(v)
         return qd, vd
 
-    limit_raw = ma_to_raw(a.limit_ma)
+    limit_raw = [ma_to_raw(x) for x in lim_ma]
     others = [i for i in ARM_IDS if i not in active]
     print(f'포트 latency_timer={latency_timer()}')
     print('시작 자세 ' + ' '.join(f'{x:+.3f}' for x in q_start) + ' rad')
     print('목표 자세 ' + ' '.join(f'{x:+.3f}' for x in q_goal) + f' rad  (T={a.T}s, 되돌아옴={not a.no_return}, 총 {t_end:.1f}s)')
-    print(f'PID: ID {active}, Kp {kp}, Ki {ki}, Kd {kd}, kt {a.kt}, 중력 보상 {not a.no_gravity}, 상한 {a.limit_ma:.0f} mA')
-    print(f'위치로 붙잡을 관절: ID {others}. 오차 {math.degrees(a.err_guard):.1f}° 또는 {a.vel_guard} rad/s 넘으면 정지')
+    print(f'PID: ID {active}, Kp {kp}, Ki {ki}, Kd {kd}, 속도 필터 {a.vel_filter}s, 게인 서서히 {a.gain_ramp}s(ID {sorted(no_ramp)} 제외), kt {a.kt}, 중력 보상 {not a.no_gravity}, 상한 {[int(x) for x in lim_ma]} mA')
+    print(f'위치로 붙잡을 관절: ID {others}. 오차 {math.degrees(a.err_guard):.1f}°, 속도 {a.vel_guard} rad/s, 목표 속도와 차이 {a.vel_err_guard} rad/s 넘으면 정지')
     if not a.yes:
         input('준비되면 Enter (취소는 Ctrl-C)')
 
     os.makedirs(LOG_DIR, exist_ok=True)
     base = os.path.join(LOG_DIR, f'pid_{time.strftime("%Y%m%d_%H%M%S")}_{"-".join(map(str, active))}')
 
-    def torque_cmd(q, dq, qd, vd, integ):
+    def torque_cmd(q, dq, qd, vd, integ, fb=1.0):
+        """fb: 되먹임(비례·적분·미분) 항에 곱하는 배율 (시작할 때 0 → 1)."""
         g = [0.0] * 4 if a.no_gravity else gravity_torque(q)
         tau = []
         for k in range(4):
             e, de = qd[k] - q[k], vd[k] - dq[k]
-            tau.append(g[k] + kp[k] * e + ki[k] * integ[k] + kd[k] * de)
+            f = fb[k] if isinstance(fb, list) else fb
+            tau.append(g[k] + f * (kp[k] * e + ki[k] * integ[k] + kd[k] * de))
         return tau, g
 
     switched, rows, dts, comms = [], [], [], []
     reason = '끝까지 완료'
     integ = [0.0] * 4
+    dq_f = None     # 미분 항용으로 부드럽게 한 속도
     try:
         for i in ARM_IDS:      # 모두 위치 제어로 지금 자리 붙잡기
             if not (orig[i]['operating_mode'] == MODE_POSITION and orig[i]['torque_enable'] == 1):
                 hold_position(bus, i, MODE_POSITION)
         q_now = read_q(bus)
         tau0, _ = torque_cmd(q_now, [0.0] * 4, q_now, [0.0] * 4, integ)
-        for k, i in enumerate(ARM_IDS):
+        # 위팔(ID 12)은 팔 전체 무게를 버티므로 가장 마지막에 바꿔서 바꾸자마자 바로 되먹임이 붙게 한다
+        order = sorted(range(4), key=lambda k: (ARM_IDS[k] in no_ramp, k))
+        for k in order:
+            i = ARM_IDS[k]
             if i not in active:
                 continue
-            init_raw = max(-limit_raw, min(limit_raw, ma_to_raw(tau0[k] / a.kt * 1000)))
+            init_raw = max(-limit_raw[k], min(limit_raw[k], ma_to_raw(tau0[k] / a.kt * 1000)))
             print(f'  ID {i} 전류 제어 시작값 {init_raw * CURRENT_UNIT_MA:+.1f} mA')
             bus.write(i, ADDR_TORQUE_ENABLE, 1, 0)
             switched.append(i)
             bus.write(i, ADDR_OPERATING_MODE, 1, MODE_CURRENT)
-            bus.write(i, ADDR_CURRENT_LIMIT, 2, limit_raw)
+            bus.write(i, ADDR_CURRENT_LIMIT, 2, limit_raw[k])
             bus.write(i, ADDR_GOAL_CURRENT, 2, init_raw)
             bus.write(i, ADDR_TORQUE_ENABLE, 1, 1)
 
@@ -215,11 +232,18 @@ def main():
                     integ[k] += (qd[k] - q[k]) * dt_s
                     lim = a.i_max / ki[k]
                     integ[k] = max(-lim, min(lim, integ[k]))
-            tau, g = torque_cmd(q, dq, qd, vd, integ)
+            if dq_f is None or a.vel_filter <= 0:
+                dq_f = list(dq)
+            else:
+                alpha = dt_s / (a.vel_filter + dt_s)
+                dq_f = [dq_f[k] + alpha * (dq[k] - dq_f[k]) for k in range(4)]
+            ramp = min(1.0, t / a.gain_ramp) if a.gain_ramp > 0 else 1.0
+            fb = [1.0 if ARM_IDS[k] in no_ramp else ramp for k in range(4)]
+            tau, g = torque_cmd(q, dq_f, qd, vd, integ, fb)
             goal_raw = [0] * 4
             for k, i in enumerate(ARM_IDS):
                 if i in active:
-                    goal_raw[k] = max(-limit_raw, min(limit_raw, ma_to_raw(tau[k] / a.kt * 1000)))
+                    goal_raw[k] = max(-limit_raw[k], min(limit_raw[k], ma_to_raw(tau[k] / a.kt * 1000)))
                     v = goal_raw[k] & 0xFFFF
                     gsw.changeParam(i, [v & 0xFF, v >> 8])
             gsw.txPacket()
@@ -233,9 +257,10 @@ def main():
                 if i not in active:
                     continue
                 lo, hi = JOINT_LIMITS[k]
-                if abs(qd[k] - q[k]) > a.err_guard or abs(dq[k]) > a.vel_guard or not (lo < q[k] < hi):
+                if (abs(qd[k] - q[k]) > a.err_guard or abs(dq[k]) > a.vel_guard
+                        or abs(dq[k] - vd[k]) > a.vel_err_guard or not (lo < q[k] < hi)):
                     reason = (f'안전장치: ID {i} t={t:.2f}s 오차 {math.degrees(qd[k] - q[k]):+.1f}° '
-                              f'속도 {dq[k]:+.2f} rad/s 각도 {q[k]:+.3f} rad')
+                              f'속도 {dq[k]:+.2f} rad/s (목표 {vd[k]:+.2f}) 각도 {q[k]:+.3f} rad')
                     break
             if reason != '끝까지 완료':
                 break

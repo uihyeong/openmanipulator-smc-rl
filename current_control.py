@@ -283,8 +283,11 @@ def main():
             prof = {i: (bus.read(i, ADDR_PROFILE_ACCEL, 4), bus.read(i, ADDR_PROFILE_VELOCITY, 4)) for i in ARM_IDS}
             set_profile(bus, a.move_speed)
             try:
-                q = move_pose(bus, move_to, a.move_speed)
+                # 위치 제어는 중력·마찰 때문에 2° 안팎이 남을 수 있다(관절 2). 0.05 rad(2.9°)까지 도착으로 본다.
+                q = move_pose(bus, move_to, a.move_speed, tol=0.05)
                 print('  도착 ' + ' '.join(f'{x:+.3f}' for x in q) + ' rad. 위치 제어로 붙잡은 채 종료 (토크 켜짐)')
+            except RuntimeError as e:
+                print(f'  [알림] 목표에 다 못 감: {e}. 그 자리에서 위치 제어로 붙잡고 있음 (토크 켜짐)')
             finally:
                 for i, (acc, vel) in prof.items():
                     bus.write(i, ADDR_PROFILE_ACCEL, 4, acc)

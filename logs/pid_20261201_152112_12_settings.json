@@ -1,0 +1,78 @@
+{
+ "args": {
+  "joints": "12",
+  "delta": "0,0.1,0,0",
+  "T": 12.0,
+  "hold_before": 2.0,
+  "hold_mid": 2.0,
+  "hold_after": 2.0,
+  "no_return": false,
+  "kp": "3,8,3,1.5",
+  "ki": "2,2,2,1",
+  "kd": "0.1,0.1,0.1,0.05",
+  "i_max": 0.2,
+  "kt": 1.5,
+  "no_gravity": false,
+  "limit_ma": 500.0,
+  "err_guard": 0.15,
+  "vel_guard": 1.0,
+  "period": 0.01,
+  "yes": false
+ },
+ "original": {
+  "11": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "12": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "13": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "14": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  }
+ },
+ "q_start": [
+  0.0,
+  0.018407769454627854,
+  0.024543692606170175,
+  0.006135923151542766
+ ],
+ "reason": "\ub05d\uae4c\uc9c0 \uc644\ub8cc",
+ "loop_dt_ms": {
+  "n": 2999,
+  "mean": 9.999999850950152,
+  "min": 9.999486001106561,
+  "p50": 9.999997000704752,
+  "p99": 10.000226999181905,
+  "max": 10.000436999689555,
+  "over10": 47.81593864621541,
+  "over11": 0.0
+ },
+ "comm_ms": {
+  "n": 3000,
+  "mean": 6.327366662356023,
+  "min": 5.912771999646793,
+  "p50": 6.183172001328785,
+  "p99": 7.921258998976555,
+  "max": 8.094819000689313,
+  "over10": 0.0,
+  "over11": 0.0
+ },
+ "error_deg": {
+  "joint2": {
+   "mean_abs": 1.14595894406816,
+   "max_abs": 3.3265929585295595,
+   "final": -3.252108445162553
+  }
+ }
+}
