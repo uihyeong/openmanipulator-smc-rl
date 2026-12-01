@@ -1,0 +1,281 @@
+"""9차/10차: 실제 로봇 PID (중력 보상 + 관절별 게인, 4차 구조). 전류(토크) 제어로 직접 돌린다.
+
+  τ = G(q) + Kp·e + Ki·∫e + Kd·ė,   e = q목표 - q,   전류 = τ / kt
+
+  # 지금 자리를 PID로 붙잡기만 (목표 변화 0)
+  python3 pid_control.py --joints 13 --delta 0,0,0,0 --T 0 --hold-before 5 --hold-after 0
+  # 아래팔만 0.3 rad를 6초 동안 5차 다항식으로 갔다가 되돌아오기
+  python3 pid_control.py --joints 13 --delta 0,0,0.3,0 --T 6
+
+안전장치
+  - 시작 위치에서 바로 PID를 건다(이 스크립트는 위치 제어 이동을 하지 않는다). 자세 맞추기는 current_control.py --move.
+  - 전환 순간 Goal Current 를 중력 보상 전류로 미리 써 둔다(처짐 방지).
+  - 추종 오차 > --err-guard, 속도 > --vel-guard, 관절 한계 근처면 즉시 위치 제어로 그 자리를 붙잡고 끝낸다.
+  - 끝나도 자동으로 다른 자세로 움직이지 않는다. 토크도 켠 채로 둔다(끄기: current_control.py --release).
+  - 적분 항은 --i-max [N·m]로 제한한다.
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+import time
+
+from dynamixel_sdk import COMM_SUCCESS, GroupSyncRead, GroupSyncWrite
+
+from current_control import (ADDR_CURRENT_LIMIT, ADDR_GOAL_CURRENT, ADDR_OPERATING_MODE,
+                             ADDR_PRESENT_CURRENT, ADDR_TORQUE_ENABLE, ARM_IDS, CURRENT_UNIT_MA,
+                             JOINT_LIMITS, LOG_DIR, MODE_CURRENT, MODE_POSITION, READ_LEN,
+                             VEL_UNIT_RADS, Bus, fmt_stats, hold_position, latency_timer,
+                             ma_to_raw, raw_to_rad, read_q, ros_driver_running, s16, s32, stats_ms)
+from omx_gravity import gravity_torque
+
+
+def quintic(q0, dq, T, t):
+    """0 → dq 를 T 초 동안 5차 다항식(시작·끝 속도·가속도 0)으로. (위치, 속도)."""
+    if T <= 0:
+        return q0 + dq, 0.0
+    tau = min(max(t / T, 0.0), 1.0)
+    s = 10 * tau**3 - 15 * tau**4 + 6 * tau**5
+    ds = (30 * tau**2 - 60 * tau**3 + 30 * tau**4) / T
+    return q0 + dq * s, dq * ds
+
+
+def floats(s, n, name):
+    v = [float(x) for x in s.split(',')]
+    if len(v) != n:
+        sys.exit(f'{name} 는 {n}개')
+    return v
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--joints', default='13', help='PID로 돌릴 ID (쉼표), 나머지는 위치 제어로 붙잡음')
+    ap.add_argument('--delta', default='0,0,0,0', help='joint1~4 목표 변화 [rad] (PID 관절만 0 아닌 값 허용)')
+    ap.add_argument('--T', type=float, default=6.0, help='가는 데 걸리는 시간 [s] (되돌아올 때도 같음)')
+    ap.add_argument('--hold-before', type=float, default=2.0, help='움직이기 전 제자리 PID [s]')
+    ap.add_argument('--hold-mid', type=float, default=2.0, help='도착 후 머무는 시간 [s]')
+    ap.add_argument('--hold-after', type=float, default=2.0, help='되돌아온 뒤 머무는 시간 [s]')
+    ap.add_argument('--no-return', action='store_true', help='되돌아오지 않고 도착 자리에서 끝냄')
+    ap.add_argument('--kp', default='3,3,3,1.5', help='joint1~4 Kp [N·m/rad]')
+    ap.add_argument('--ki', default='2,2,2,1', help='joint1~4 Ki [N·m/(rad·s)]')
+    ap.add_argument('--kd', default='0.1,0.1,0.1,0.05', help='joint1~4 Kd [N·m·s/rad]')
+    ap.add_argument('--i-max', type=float, default=0.2, help='적분 항 최대 [N·m]')
+    ap.add_argument('--kt', type=float, default=1.5, help='토크/전류 변환값 [N·m/A] (9차 측정 약 1.5)')
+    ap.add_argument('--no-gravity', action='store_true', help='중력 보상 끄기')
+    ap.add_argument('--limit-ma', type=float, default=450.0, help='전류 상한 [mA]')
+    ap.add_argument('--err-guard', type=float, default=0.15, help='추종 오차 한계 [rad] (넘으면 정지)')
+    ap.add_argument('--vel-guard', type=float, default=1.0, help='속도 한계 [rad/s] (넘으면 정지)')
+    ap.add_argument('--period', type=float, default=0.01)
+    ap.add_argument('--yes', action='store_true')
+    a = ap.parse_args()
+
+    active = [int(x) for x in a.joints.split(',') if x.strip()]
+    if not active or any(i not in ARM_IDS for i in active):
+        sys.exit('--joints 는 11~14 중에서')
+    delta = floats(a.delta, 4, '--delta')
+    kp, ki, kd = floats(a.kp, 4, '--kp'), floats(a.ki, 4, '--ki'), floats(a.kd, 4, '--kd')
+    for k, i in enumerate(ARM_IDS):
+        if i not in active and delta[k] != 0:
+            sys.exit(f'joint{k + 1} 은 PID 관절이 아니라 --delta 가 0이어야 한다')
+    if max(abs(x) for x in delta) > 0.6:
+        sys.exit('--delta 는 관절당 0.6 rad 이하 (처음엔 0.3 이하 권장)')
+    if a.T and max(abs(x) for x in delta) / a.T * 1.875 > 0.5:
+        sys.exit('최고 속도가 0.5 rad/s 를 넘는다. --T 를 늘린다')
+    if not (0 < a.limit_ma <= 700):
+        sys.exit('--limit-ma 는 0 초과 700 이하')
+    if max(kp) > 20 or max(ki) > 20 or max(kd) > 1:
+        sys.exit('게인이 너무 크다 (Kp, Ki ≤ 20, Kd ≤ 1)')
+    if ros_driver_running():
+        sys.exit('ros2_control_node(hardware.launch.py)가 실행 중이다. 먼저 끈다.')
+
+    bus = Bus()
+    for i in ARM_IDS:
+        if bus.ping(i) is None:
+            bus.close()
+            sys.exit(f'ID {i} 응답 없음 (전원/케이블 확인)')
+    orig = {i: {'operating_mode': bus.read(i, ADDR_OPERATING_MODE, 1),
+                'current_limit': bus.read(i, ADDR_CURRENT_LIMIT, 2),
+                'torque_enable': bus.read(i, ADDR_TORQUE_ENABLE, 1)} for i in ARM_IDS}
+    q_start = read_q(bus)
+    q_goal = [q_start[k] + delta[k] for k in range(4)]
+    for k, (lo, hi) in enumerate(JOINT_LIMITS):
+        if not (lo <= q_goal[k] <= hi):
+            bus.close()
+            sys.exit(f'joint{k + 1} 목표 {q_goal[k]:+.3f} rad 가 한계 밖')
+
+    t_go = a.hold_before
+    t_arrive = t_go + a.T
+    t_back = t_arrive + a.hold_mid
+    t_end = t_back + (0 if a.no_return else a.T + a.hold_after)
+    if a.no_return:
+        t_end = t_arrive + a.hold_mid
+
+    def ref(t):
+        """(목표 위치 4개, 목표 속도 4개)"""
+        qd, vd = [], []
+        for k in range(4):
+            if t < t_go:
+                p, v = q_start[k], 0.0
+            elif t < t_back or a.no_return:
+                p, v = quintic(q_start[k], delta[k], a.T, t - t_go)
+            else:
+                p, v = quintic(q_goal[k], -delta[k], a.T, t - t_back)
+            qd.append(p)
+            vd.append(v)
+        return qd, vd
+
+    limit_raw = ma_to_raw(a.limit_ma)
+    others = [i for i in ARM_IDS if i not in active]
+    print(f'포트 latency_timer={latency_timer()}')
+    print('시작 자세 ' + ' '.join(f'{x:+.3f}' for x in q_start) + ' rad')
+    print('목표 자세 ' + ' '.join(f'{x:+.3f}' for x in q_goal) + f' rad  (T={a.T}s, 되돌아옴={not a.no_return}, 총 {t_end:.1f}s)')
+    print(f'PID: ID {active}, Kp {kp}, Ki {ki}, Kd {kd}, kt {a.kt}, 중력 보상 {not a.no_gravity}, 상한 {a.limit_ma:.0f} mA')
+    print(f'위치로 붙잡을 관절: ID {others}. 오차 {math.degrees(a.err_guard):.1f}° 또는 {a.vel_guard} rad/s 넘으면 정지')
+    if not a.yes:
+        input('준비되면 Enter (취소는 Ctrl-C)')
+
+    os.makedirs(LOG_DIR, exist_ok=True)
+    base = os.path.join(LOG_DIR, f'pid_{time.strftime("%Y%m%d_%H%M%S")}_{"-".join(map(str, active))}')
+
+    def torque_cmd(q, dq, qd, vd, integ):
+        g = [0.0] * 4 if a.no_gravity else gravity_torque(q)
+        tau = []
+        for k in range(4):
+            e, de = qd[k] - q[k], vd[k] - dq[k]
+            tau.append(g[k] + kp[k] * e + ki[k] * integ[k] + kd[k] * de)
+        return tau, g
+
+    switched, rows, dts, comms = [], [], [], []
+    reason = '끝까지 완료'
+    integ = [0.0] * 4
+    try:
+        for i in ARM_IDS:      # 모두 위치 제어로 지금 자리 붙잡기
+            if not (orig[i]['operating_mode'] == MODE_POSITION and orig[i]['torque_enable'] == 1):
+                hold_position(bus, i, MODE_POSITION)
+        q_now = read_q(bus)
+        tau0, _ = torque_cmd(q_now, [0.0] * 4, q_now, [0.0] * 4, integ)
+        for k, i in enumerate(ARM_IDS):
+            if i not in active:
+                continue
+            init_raw = max(-limit_raw, min(limit_raw, ma_to_raw(tau0[k] / a.kt * 1000)))
+            print(f'  ID {i} 전류 제어 시작값 {init_raw * CURRENT_UNIT_MA:+.1f} mA')
+            bus.write(i, ADDR_TORQUE_ENABLE, 1, 0)
+            switched.append(i)
+            bus.write(i, ADDR_OPERATING_MODE, 1, MODE_CURRENT)
+            bus.write(i, ADDR_CURRENT_LIMIT, 2, limit_raw)
+            bus.write(i, ADDR_GOAL_CURRENT, 2, init_raw)
+            bus.write(i, ADDR_TORQUE_ENABLE, 1, 1)
+
+        gsr = GroupSyncRead(bus.port, bus.pk, ADDR_PRESENT_CURRENT, READ_LEN)
+        for i in ARM_IDS:
+            gsr.addParam(i)
+        gsw = GroupSyncWrite(bus.port, bus.pk, ADDR_GOAL_CURRENT, 2)
+        for i in active:
+            gsw.addParam(i, [0, 0])
+
+        fails = 0
+        t0 = time.perf_counter()
+        t_next = t0
+        t_prev = None
+        while True:
+            while True:
+                rem = t_next - time.perf_counter()
+                if rem <= 0:
+                    break
+                if rem > 0.002:
+                    time.sleep(rem - 0.0015)
+            t_next += a.period
+            t_loop = time.perf_counter()
+            t = t_loop - t0
+            if t >= t_end:
+                break
+            dt_s = (t_loop - t_prev) if t_prev is not None else a.period
+            if t_prev is not None:
+                dts.append(dt_s * 1000)
+            t_prev = t_loop
+
+            c0 = time.perf_counter()
+            comm = gsr.txRxPacket()
+            if comm != COMM_SUCCESS or not all(gsr.isAvailable(i, ADDR_PRESENT_CURRENT, READ_LEN) for i in ARM_IDS):
+                fails += 1
+                if fails >= 3:
+                    reason = f'Sync Read 연속 실패: {bus.pk.getTxRxResult(comm)}'
+                    break
+                continue
+            fails = 0
+            cur = [s16(gsr.getData(i, 126, 2)) for i in ARM_IDS]
+            dq = [s32(gsr.getData(i, 128, 4)) * VEL_UNIT_RADS for i in ARM_IDS]
+            q = [raw_to_rad(s32(gsr.getData(i, 132, 4))) for i in ARM_IDS]
+            qd, vd = ref(t)
+
+            for k in range(4):
+                if ARM_IDS[k] in active and ki[k] > 0:
+                    integ[k] += (qd[k] - q[k]) * dt_s
+                    lim = a.i_max / ki[k]
+                    integ[k] = max(-lim, min(lim, integ[k]))
+            tau, g = torque_cmd(q, dq, qd, vd, integ)
+            goal_raw = [0] * 4
+            for k, i in enumerate(ARM_IDS):
+                if i in active:
+                    goal_raw[k] = max(-limit_raw, min(limit_raw, ma_to_raw(tau[k] / a.kt * 1000)))
+                    v = goal_raw[k] & 0xFFFF
+                    gsw.changeParam(i, [v & 0xFF, v >> 8])
+            gsw.txPacket()
+            comms.append((time.perf_counter() - c0) * 1000)
+            rows.append([f'{t:.4f}'] + [f'{x:.5f}' for x in qd] + [f'{x:.5f}' for x in q]
+                        + [f'{x:.4f}' for x in dq] + [f'{x * CURRENT_UNIT_MA:.1f}' for x in cur]
+                        + [f'{x * CURRENT_UNIT_MA:.1f}' for x in goal_raw] + [f'{x:.4f}' for x in g])
+
+            # 안전장치
+            for k, i in enumerate(ARM_IDS):
+                if i not in active:
+                    continue
+                lo, hi = JOINT_LIMITS[k]
+                if abs(qd[k] - q[k]) > a.err_guard or abs(dq[k]) > a.vel_guard or not (lo < q[k] < hi):
+                    reason = (f'안전장치: ID {i} t={t:.2f}s 오차 {math.degrees(qd[k] - q[k]):+.1f}° '
+                              f'속도 {dq[k]:+.2f} rad/s 각도 {q[k]:+.3f} rad')
+                    break
+            if reason != '끝까지 완료':
+                break
+    except KeyboardInterrupt:
+        reason = 'Ctrl-C'
+    except Exception as e:
+        reason = f'오류: {e}'
+    finally:
+        for i in switched:
+            try:
+                bus.write(i, ADDR_GOAL_CURRENT, 2, 0)
+                hold_position(bus, i, orig[i]['operating_mode'], orig[i]['current_limit'])
+            except RuntimeError as e:
+                print(f'  [오류] ID {i} 복원 실패: {e}')
+        print(f'\n종료 이유: {reason}')
+        print('모든 관절 위치 제어로 지금 자리를 붙잡고 있음 (토크 켜짐, 자동으로 움직이지 않음)')
+
+    header = (['t'] + [f'qd{j}' for j in range(1, 5)] + [f'q{j}' for j in range(1, 5)]
+              + [f'dq{j}' for j in range(1, 5)] + [f'I{j}_mA' for j in range(1, 5)]
+              + [f'goal{j}_mA' for j in range(1, 5)] + [f'G{j}' for j in range(1, 5)])
+    with open(base + '.csv', 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+
+    summary = {'reason': reason, 'loop_dt_ms': stats_ms(dts), 'comm_ms': stats_ms(comms), 'error_deg': {}}
+    print(fmt_stats('반복 간격', summary['loop_dt_ms']))
+    print(fmt_stats('통신 시간', summary['comm_ms']))
+    for k, i in enumerate(ARM_IDS):
+        if i in active and rows:
+            e = [math.degrees(float(r[1 + k]) - float(r[5 + k])) for r in rows]
+            ae = [abs(x) for x in e]
+            st = {'mean_abs': sum(ae) / len(ae), 'max_abs': max(ae), 'final': e[-1]}
+            summary['error_deg'][f'joint{k + 1}'] = st
+            print(f'joint{k + 1} 오차: 평균 {st["mean_abs"]:.2f}°, 최대 {st["max_abs"]:.2f}°, 마지막 {st["final"]:+.2f}°')
+    with open(base + '_settings.json', 'w') as f:
+        json.dump({'args': vars(a), 'original': orig, 'q_start': q_start, **summary}, f, indent=1)
+    print(f'기록: {base}.csv')
+    bus.close()
+
+
+if __name__ == '__main__':
+    main()
