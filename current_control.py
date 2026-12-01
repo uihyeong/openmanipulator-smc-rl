@@ -15,8 +15,12 @@ hardware.launch.py 는 꺼질 때 토크를 끄므로(팔이 떨어짐) 이 스�
   2. 11~14 를 위치 제어(모드 3)로 지금 자리에 붙잡는다. --start 가 있으면 그 자세로 천천히 옮긴다.
   3. --joints 관절은 토크를 끄고 모드 0(전류 제어), Current Limit 을 --limit-ma 로 바꾼 뒤 토크를 켠다.
   4. 매 반복: Sync Read(전류·속도·위치) → 목표 전류 계산 → Sync Write(Goal Current). 시간 간격을 기록한다.
-  5. 끝나거나 안전장치가 걸리면: 전류 모드 관절을 원래 모드·Current Limit 으로 되돌려 그 자리를 붙잡고,
-     --start 로 옮겼으면 처음 자세로 돌아간다. 그다음 Enter 를 누르면 11~14 토크를 끈다.
+  5. 끝나거나 안전장치가 걸리면: 전류 모드 관절을 원래 모드·Current Limit 으로 되돌려 그 자리를 붙잡는다.
+     자동으로 다른 자세로 움직이지 않는다. 옮길 때는 알린 뒤 --move 로 따로 실행한다.
+     그다음 Enter 를 누르면 11~14 토크를 끈다.
+  gravity 모드의 시작 배율(--scale)은 1.0 이하만 허용한다. 더 큰 값은 --scale-end 로 천천히 올린다.
+
+  python3 current_control.py --move 0,0,0,0     # 위치 제어로 천천히 옮기고 붙잡은 채 종료
 집게(ID 15)는 건드리지 않는다.
 """
 import argparse
@@ -219,6 +223,7 @@ def main():
     ap.add_argument('--vel-guard', type=float, default=2.0, help='속도가 이보다 [rad/s] 크면 중단')
     ap.add_argument('--start', default='', help='전류 제어 전에 위치 제어로 옮길 자세 joint1~4 [rad], 예: 0,0,0,0')
     ap.add_argument('--move-speed', type=float, default=0.3, help='위치 제어 이동 속도 [rad/s]')
+    ap.add_argument('--move', default='', help='위치 제어로 이 자세 joint1~4 [rad]까지 천천히 옮기고 붙잡은 채 종료')
     ap.add_argument('--release', action='store_true', help='ID 11~14 토크만 끄고 종료')
     ap.add_argument('--yes', action='store_true', help='시작 전 확인 질문 생략')
     a = ap.parse_args()
@@ -241,6 +246,12 @@ def main():
             sys.exit('--scale, --scale-end 는 0~2')
     if a.scale_end is not None and a.hold >= a.duration:
         sys.exit('--hold 는 --duration 보다 짧아야 한다')
+    if a.mode == 'gravity' and a.scale > 1.0:
+        # 2026-12-01: 1.6 배를 한꺼번에 주자 마찰이 바로 풀려 아래팔이 튀어 오름. 시작은 1.0 이하로만.
+        sys.exit('--scale(시작 배율)은 1.0 이하. 더 큰 값은 --scale-end 로 천천히 올린다')
+    move_to = [float(x) for x in a.move.split(',')] if a.move else None
+    if move_to is not None and len(move_to) != 4:
+        sys.exit('--move 는 4개')
 
     def scale_at(t):
         if a.scale_end is None or t <= a.hold:
@@ -261,6 +272,25 @@ def main():
         input('11~14 토크를 끕니다. 팔이 떨어지니 받치고 Enter')
         release(bus, ARM_IDS)
         bus.close()
+        return
+
+    if move_to is not None:
+        try:
+            for i in ARM_IDS:
+                if not (bus.read(i, ADDR_OPERATING_MODE, 1) == MODE_POSITION
+                        and bus.read(i, ADDR_TORQUE_ENABLE, 1) == 1):
+                    hold_position(bus, i, MODE_POSITION)
+            prof = {i: (bus.read(i, ADDR_PROFILE_ACCEL, 4), bus.read(i, ADDR_PROFILE_VELOCITY, 4)) for i in ARM_IDS}
+            set_profile(bus, a.move_speed)
+            try:
+                q = move_pose(bus, move_to, a.move_speed)
+                print('  도착 ' + ' '.join(f'{x:+.3f}' for x in q) + ' rad. 위치 제어로 붙잡은 채 종료 (토크 켜짐)')
+            finally:
+                for i, (acc, vel) in prof.items():
+                    bus.write(i, ADDR_PROFILE_ACCEL, 4, acc)
+                    bus.write(i, ADDR_PROFILE_VELOCITY, 4, vel)
+        finally:
+            bus.close()
         return
 
     # 1. 원래 설정 기록
@@ -289,7 +319,7 @@ def main():
     limit_raw = ma_to_raw(a.limit_ma)
     others = [i for i in ARM_IDS if i not in active]
     rest_q = read_q(bus)
-    print(f'\n지금 자세(끝나면 여기로 돌아옴): ' + ' '.join(f'{x:+.3f}' for x in rest_q) + ' rad')
+    print(f'\n지금 자세: ' + ' '.join(f'{x:+.3f}' for x in rest_q) + ' rad (끝나도 자동으로 돌아오지 않음)')
     if start:
         print(f'시작 자세로 이동: ' + ' '.join(f'{x:+.3f}' for x in start) + f' rad ({a.move_speed} rad/s)')
     print(f'전류 제어: ID {active} (모드 {a.mode}, 상한 {a.limit_ma:.0f} mA = {limit_raw} 단위)'
@@ -420,12 +450,11 @@ def main():
             except RuntimeError as e:
                 print(f'  [오류] ID {i} 복원 실패: {e}')
         print(f'\n종료 이유: {reason}')
+        # 자동으로 처음 자세로 돌아가지 않는다 (2026-12-01: 예고 없이 움직여 위험했음).
+        # 돌아갈 때는 알린 뒤 --move 로 따로 실행한다.
         if moved:
-            try:
-                print('처음 자세로 돌아감')
-                move_pose(bus, rest_q, a.move_speed, tol=0.06)
-            except (RuntimeError, ValueError) as e:
-                print(f'  [오류] 처음 자세 복귀 실패: {e}')
+            print('처음 자세로 돌아가려면 (알린 뒤 실행): python3 current_control.py --move '
+                  + ','.join(f'{x:.3f}' for x in rest_q))
         for i in ARM_IDS:
             try:
                 bus.write(i, ADDR_PROFILE_ACCEL, 4, orig[i]['profile_accel'])
