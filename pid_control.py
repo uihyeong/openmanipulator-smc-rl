@@ -52,28 +52,32 @@ def quintic(q0, dq, T, t):
     return q0 + dq * s, dq * ds, dq * dds
 
 
-def smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fb=(1.0, 1.0, 1.0, 1.0), decouple=False):
+def smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fb=(1.0, 1.0, 1.0, 1.0), decouple=False,
+               k2sat=(0.0, 0.0, 0.0, 0.0), phi=(1.0, 1.0, 1.0, 1.0)):
     """8차 SMC (smc_law.smc8 과 같은 식, 토크 한계로 자르지 않음). 관절별 λ·K4 허용.
     fb: 관절별 되먹임 배율 (λė 와 강건항에 곱함, 시작할 때 서서히 키우기용). (토크 4개, τ_r 4개).
     decouple=True: 되먹임(λė + 강건항)에는 M 의 대각 성분만 곱한다 (관절 사이 결합 뺌).
       목표 가속도 항 M·q̈목표 와 C q̇ + G 는 그대로. 관절별 게인이 크게 다를 때 큰 게인 관절의
-      오차가 관성 결합으로 다른 관절에 새어 들어가는 것을 막는다 (2026-12-02 SMC B단계, 9차_기록.md)."""
+      오차가 관성 결합으로 다른 관절에 새어 들어가는 것을 막는다 (2026-12-02 SMC B단계, 9차_기록.md).
+    k2sat, phi: 7차 경계층 강건항 K2·sat(S/φ) [N·m] (M 을 곱하지 않음). λ = K4 이고 k2sat 를 켜면 7차 SMC 식과 같다
+      (smc_law.smc7, 7차는 k1 = λ). 0 이면 꺼짐."""
     M, h = dyn(q, dq)
     k1, k2, k3 = k123
-    inner, r = [], []
+    inner, r, sw = [], [], []
     for k in range(4):
         e, de = qd[k] - q[k], vd[k] - dq[k]
         S = de + lam[k] * e
         tS = math.tanh(S)
         r.append(k1 * tS + k2 * abs(S) ** ALPHA * tS + k3 * abs(S) ** XI * tS + k4[k] * S)
         inner.append(ad[k] + fb[k] * (lam[k] * de + r[k]))
+        sw.append(fb[k] * k2sat[k] * max(-1.0, min(1.0, S / phi[k])) if k2sat[k] > 0 else 0.0)
     if decouple:
         fbk = [inner[k] - ad[k] for k in range(4)]
-        tau = [sum(M[i][j] * ad[j] for j in range(4)) + M[i][i] * fbk[i] + h[i] for i in range(4)]
-        tau_r = [fb[i] * M[i][i] * r[i] for i in range(4)]
+        tau = [sum(M[i][j] * ad[j] for j in range(4)) + M[i][i] * fbk[i] + h[i] + sw[i] for i in range(4)]
+        tau_r = [fb[i] * M[i][i] * r[i] + sw[i] for i in range(4)]
         return tau, tau_r
-    tau = [sum(M[i][j] * inner[j] for j in range(4)) + h[i] for i in range(4)]
-    tau_r = [fb[i] * sum(M[i][j] * r[j] for j in range(4)) for i in range(4)]
+    tau = [sum(M[i][j] * inner[j] for j in range(4)) + h[i] + sw[i] for i in range(4)]
+    tau_r = [fb[i] * sum(M[i][j] * r[j] for j in range(4)) + sw[i] for i in range(4)]
     return tau, tau_r
 
 
@@ -98,6 +102,10 @@ def main():
     ap.add_argument('--k4', default='20,20,20,100', help='SMC: joint1~4 K4 [1/s] (오차에 비례하는 강건항)')
     ap.add_argument('--decouple', action='store_true',
                     help='SMC: 되먹임에 M 대각 성분만 곱함 (관절별 게인이 다를 때 결합으로 새는 것 방지, 시뮬레이션 식과 다름)')
+    ap.add_argument('--k2sat', default='0,0,0,0',
+                    help='SMC: joint1~4 7차 경계층 강건항 K2 [N·m] (M 을 곱하지 않음, 0 이면 꺼짐). 9차 측정 마찰: 위팔 약 0.29, 아래팔 약 0.18 N·m')
+    ap.add_argument('--phi', default='',
+                    help='SMC: joint1~4 경계층 폭 φ [rad/s]. 비우면 7차 설계 규칙 φ = 6·K2·주기 / (경로 위 M_ii 최솟값)')
     ap.add_argument('--k123', default='0,0,0', help='SMC: K1, K2, K3 (네 관절 공통, 8차 고정 게인은 0,0,0)')
     ap.add_argument('--kp', default='3,3,3,1.5', help='joint1~4 Kp [N·m/rad]')
     ap.add_argument('--ki', default='2,2,2,1', help='joint1~4 Ki [N·m/(rad·s)]')
@@ -161,6 +169,22 @@ def main():
             bus.close()
             sys.exit(f'joint{k + 1} 목표 {q_goal[k]:+.3f} rad 가 한계 밖')
 
+    k2sat = floats(a.k2sat, 4, '--k2sat')
+    if a.ctrl == 'smc' and (min(k2sat) < 0 or max(k2sat) > 0.4):
+        sys.exit('--k2sat 는 관절당 0∼0.4 N·m (9차 측정 마찰 최대 약 0.29 N·m)')
+    if a.phi:
+        phi = floats(a.phi, 4, '--phi')
+    else:   # 7차 설계 규칙 φ = 6·K2·Tc / M_min (Tc = 제어 주기), M_min 은 이번 경로 위 M_ii 최솟값
+        m_min = [1e9] * 4
+        for n in range(101):
+            sn = n / 100
+            sn = 10 * sn**3 - 15 * sn**4 + 6 * sn**5
+            Mn, _ = dyn([q_start[k] + delta[k] * sn for k in range(4)], [0.0] * 4)
+            m_min = [min(m_min[k], Mn[k][k]) for k in range(4)]
+        phi = [6 * k2sat[k] * a.period / m_min[k] if k2sat[k] > 0 else 1.0 for k in range(4)]
+    if min(phi) <= 0:
+        sys.exit('--phi 는 0보다 커야 한다')
+
     t_go = a.hold_before
     t_arrive = t_go + a.T
     t_back = t_arrive + a.hold_mid
@@ -190,7 +214,7 @@ def main():
     print('목표 자세 ' + ' '.join(f'{x:+.3f}' for x in q_goal) + f' rad  (T={a.T}s, 되돌아옴={not a.no_return}, 총 {t_end:.1f}s)')
     if a.ctrl == 'smc':
         Mz, _ = dyn([0.0] * 4, [0.0] * 4)
-        print(f'SMC: ID {active}, λ {lam}, K4 {k4}, K1∼K3 {k123}, 결합 뺌 {a.decouple}  (0 자세 유효 Kp '
+        print(f'SMC: ID {active}, λ {lam}, K4 {k4}, K1∼K3 {k123}, 결합 뺌 {a.decouple}, K2·sat {k2sat} N·m, φ {[round(x, 3) for x in phi]}  (0 자세 유효 Kp '
               + str([round(Mz[k][k] * lam[k] * k4[k], 2) for k in range(4)]) + ', 유효 Kd '
               + str([round(Mz[k][k] * (lam[k] + k4[k]), 3) for k in range(4)]) + ')')
     gains_txt = '' if a.ctrl == 'smc' else f'Kp {kp}, Ki {ki}, Kd {kd}, '
@@ -207,7 +231,7 @@ def main():
         PID 기록용 = 중력 토크, SMC 기록용 = 강건항 τ_r."""
         fbv = fb if isinstance(fb, list) else [fb] * 4
         if a.ctrl == 'smc':
-            return smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fbv, a.decouple)
+            return smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fbv, a.decouple, k2sat, phi)
         g = [0.0] * 4 if a.no_gravity else gravity_torque(q)
         tau = []
         for k in range(4):
