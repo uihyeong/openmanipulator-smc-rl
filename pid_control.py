@@ -1,6 +1,13 @@
-"""9차/10차: 실제 로봇 PID (중력 보상 + 관절별 게인, 4차 구조). 전류(토크) 제어로 직접 돌린다.
+"""9차/10차: 실제 로봇 PID 와 SMC. 전류(토크) 제어로 직접 돌린다. 두 제어기가 전환·안전장치·기록을 같이 쓴다.
 
-  τ = G(q) + Kp·e + Ki·∫e + Kd·ė,   e = q목표 - q,   전류 = τ / kt
+  --ctrl pid (기본): τ = G(q) + Kp·e + Ki·∫e + Kd·ė,   e = q목표 - q
+  --ctrl smc       : 8차 SMC (smc_law.smc8 과 같은 식, 관절별 λ·K4 허용, SMC.md)
+                     S = ė + λe,  τ_r = M(q)·[K1 tanh S + K2|S|^α tanh S + K3|S|^ξ tanh S + K4 S]
+                     τ = M(q)·(q̈목표 + λė) + C(q,q̇)q̇ + G(q) + τ_r
+  전류 = τ / kt
+
+  # SMC 로 원래 경로 (예)
+  python3 pid_control.py --ctrl smc --joints 11,12,13,14 --delta 0.8,0.4,-0.5,0.6 --T 3 --lam 20,20,20,100 --k4 20,20,20,100
 
   # 지금 자리를 PID로 붙잡기만 (목표 변화 0)
   python3 pid_control.py --joints 13 --delta 0,0,0,0 --T 0 --hold-before 5 --hold-after 0
@@ -29,17 +36,45 @@ from current_control import (ADDR_CURRENT_LIMIT, ADDR_GOAL_CURRENT, ADDR_OPERATI
                              JOINT_LIMITS, LOG_DIR, MODE_CURRENT, MODE_POSITION, READ_LEN,
                              VEL_UNIT_RADS, Bus, fmt_stats, hold_position, latency_timer,
                              ma_to_raw, raw_to_rad, read_q, ros_driver_running, s16, s32, stats_ms)
+from omx_dynamics import dyn
 from omx_gravity import gravity_torque
+from smc_law import ALPHA, XI
 
 
 def quintic(q0, dq, T, t):
-    """0 → dq 를 T 초 동안 5차 다항식(시작·끝 속도·가속도 0)으로. (위치, 속도)."""
+    """0 → dq 를 T 초 동안 5차 다항식(시작·끝 속도·가속도 0)으로. (위치, 속도, 가속도)."""
     if T <= 0:
-        return q0 + dq, 0.0
+        return q0 + dq, 0.0, 0.0
     tau = min(max(t / T, 0.0), 1.0)
     s = 10 * tau**3 - 15 * tau**4 + 6 * tau**5
     ds = (30 * tau**2 - 60 * tau**3 + 30 * tau**4) / T
-    return q0 + dq * s, dq * ds
+    dds = (60 * tau - 180 * tau**2 + 120 * tau**3) / T**2
+    return q0 + dq * s, dq * ds, dq * dds
+
+
+def smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fb=(1.0, 1.0, 1.0, 1.0), decouple=False):
+    """8차 SMC (smc_law.smc8 과 같은 식, 토크 한계로 자르지 않음). 관절별 λ·K4 허용.
+    fb: 관절별 되먹임 배율 (λė 와 강건항에 곱함, 시작할 때 서서히 키우기용). (토크 4개, τ_r 4개).
+    decouple=True: 되먹임(λė + 강건항)에는 M 의 대각 성분만 곱한다 (관절 사이 결합 뺌).
+      목표 가속도 항 M·q̈목표 와 C q̇ + G 는 그대로. 관절별 게인이 크게 다를 때 큰 게인 관절의
+      오차가 관성 결합으로 다른 관절에 새어 들어가는 것을 막는다 (2026-12-02 SMC B단계, 9차_기록.md)."""
+    M, h = dyn(q, dq)
+    k1, k2, k3 = k123
+    inner, r = [], []
+    for k in range(4):
+        e, de = qd[k] - q[k], vd[k] - dq[k]
+        S = de + lam[k] * e
+        tS = math.tanh(S)
+        r.append(k1 * tS + k2 * abs(S) ** ALPHA * tS + k3 * abs(S) ** XI * tS + k4[k] * S)
+        inner.append(ad[k] + fb[k] * (lam[k] * de + r[k]))
+    if decouple:
+        fbk = [inner[k] - ad[k] for k in range(4)]
+        tau = [sum(M[i][j] * ad[j] for j in range(4)) + M[i][i] * fbk[i] + h[i] for i in range(4)]
+        tau_r = [fb[i] * M[i][i] * r[i] for i in range(4)]
+        return tau, tau_r
+    tau = [sum(M[i][j] * inner[j] for j in range(4)) + h[i] for i in range(4)]
+    tau_r = [fb[i] * sum(M[i][j] * r[j] for j in range(4)) for i in range(4)]
+    return tau, tau_r
 
 
 def floats(s, n, name):
@@ -58,6 +93,12 @@ def main():
     ap.add_argument('--hold-mid', type=float, default=2.0, help='도착 후 머무는 시간 [s]')
     ap.add_argument('--hold-after', type=float, default=2.0, help='되돌아온 뒤 머무는 시간 [s]')
     ap.add_argument('--no-return', action='store_true', help='되돌아오지 않고 도착 자리에서 끝냄')
+    ap.add_argument('--ctrl', choices=['pid', 'smc'], default='pid', help='제어기')
+    ap.add_argument('--lam', default='20,20,20,100', help='SMC: joint1~4 λ [1/s] (8차 고정 게인 100, SMC.md 4절)')
+    ap.add_argument('--k4', default='20,20,20,100', help='SMC: joint1~4 K4 [1/s] (오차에 비례하는 강건항)')
+    ap.add_argument('--decouple', action='store_true',
+                    help='SMC: 되먹임에 M 대각 성분만 곱함 (관절별 게인이 다를 때 결합으로 새는 것 방지, 시뮬레이션 식과 다름)')
+    ap.add_argument('--k123', default='0,0,0', help='SMC: K1, K2, K3 (네 관절 공통, 8차 고정 게인은 0,0,0)')
     ap.add_argument('--kp', default='3,3,3,1.5', help='joint1~4 Kp [N·m/rad]')
     ap.add_argument('--ki', default='2,2,2,1', help='joint1~4 Ki [N·m/(rad·s)]')
     ap.add_argument('--kd', default='0.1,0.1,0.1,0.05', help='joint1~4 Kd [N·m·s/rad]')
@@ -96,8 +137,12 @@ def main():
         lim_ma = lim_ma * 4
     if len(lim_ma) != 4 or not all(0 < x <= 700 for x in lim_ma):
         sys.exit('--limit-ma 는 값 1개 또는 4개, 각각 0 초과 700 이하')
-    if max(kp) > 20 or max(ki) > 20 or max(kd) > 1:
+    lam, k4, k123 = floats(a.lam, 4, '--lam'), floats(a.k4, 4, '--k4'), floats(a.k123, 3, '--k123')
+    if a.ctrl == 'pid' and (max(kp) > 20 or max(ki) > 20 or max(kd) > 1):
         sys.exit('게인이 너무 크다 (Kp, Ki ≤ 20, Kd ≤ 1)')
+    if a.ctrl == 'smc' and (min(lam) <= 0 or max(lam) > 150 or min(k4) < 0 or max(k4) > 250
+                            or min(k123) < 0 or max(k123) > 100):
+        sys.exit('SMC 게인 범위 밖 (8차 강화학습 범위: λ 10∼150, K1∼K3 0∼100, K4 0∼250)')
     if ros_driver_running():
         sys.exit('ros2_control_node(hardware.launch.py)가 실행 중이다. 먼저 끈다.')
 
@@ -124,40 +169,50 @@ def main():
         t_end = t_arrive + a.hold_mid
 
     def ref(t):
-        """(목표 위치 4개, 목표 속도 4개)"""
-        qd, vd = [], []
+        """(목표 위치 4개, 목표 속도 4개, 목표 가속도 4개)"""
+        qd, vd, ad = [], [], []
         for k in range(4):
             if t < t_go:
-                p, v = q_start[k], 0.0
+                p, v, acc = q_start[k], 0.0, 0.0
             elif t < t_back or a.no_return:
-                p, v = quintic(q_start[k], delta[k], a.T, t - t_go)
+                p, v, acc = quintic(q_start[k], delta[k], a.T, t - t_go)
             else:
-                p, v = quintic(q_goal[k], -delta[k], a.T, t - t_back)
+                p, v, acc = quintic(q_goal[k], -delta[k], a.T, t - t_back)
             qd.append(p)
             vd.append(v)
-        return qd, vd
+            ad.append(acc)
+        return qd, vd, ad
 
     limit_raw = [ma_to_raw(x) for x in lim_ma]
     others = [i for i in ARM_IDS if i not in active]
     print(f'포트 latency_timer={latency_timer()}')
     print('시작 자세 ' + ' '.join(f'{x:+.3f}' for x in q_start) + ' rad')
     print('목표 자세 ' + ' '.join(f'{x:+.3f}' for x in q_goal) + f' rad  (T={a.T}s, 되돌아옴={not a.no_return}, 총 {t_end:.1f}s)')
-    print(f'PID: ID {active}, Kp {kp}, Ki {ki}, Kd {kd}, 속도 필터 {a.vel_filter}s, 게인 서서히 {a.gain_ramp}s(ID {sorted(no_ramp)} 제외), kt {a.kt}, 중력 보상 {not a.no_gravity}, 상한 {[int(x) for x in lim_ma]} mA')
+    if a.ctrl == 'smc':
+        Mz, _ = dyn([0.0] * 4, [0.0] * 4)
+        print(f'SMC: ID {active}, λ {lam}, K4 {k4}, K1∼K3 {k123}, 결합 뺌 {a.decouple}  (0 자세 유효 Kp '
+              + str([round(Mz[k][k] * lam[k] * k4[k], 2) for k in range(4)]) + ', 유효 Kd '
+              + str([round(Mz[k][k] * (lam[k] + k4[k]), 3) for k in range(4)]) + ')')
+    gains_txt = '' if a.ctrl == 'smc' else f'Kp {kp}, Ki {ki}, Kd {kd}, '
+    print(f'{a.ctrl.upper()}: ID {active}, {gains_txt}속도 필터 {a.vel_filter}s, 게인 서서히 {a.gain_ramp}s(ID {sorted(no_ramp)} 제외), kt {a.kt}, 중력 보상 {not a.no_gravity}, 상한 {[int(x) for x in lim_ma]} mA')
     print(f'위치로 붙잡을 관절: ID {others}. 오차 {math.degrees(a.err_guard):.1f}°, 속도 {a.vel_guard} rad/s, 목표 속도와 차이 {a.vel_err_guard} rad/s 넘으면 정지')
     if not a.yes:
         input('준비되면 Enter (취소는 Ctrl-C)')
 
     os.makedirs(LOG_DIR, exist_ok=True)
-    base = os.path.join(LOG_DIR, f'pid_{time.strftime("%Y%m%d_%H%M%S")}_{"-".join(map(str, active))}')
+    base = os.path.join(LOG_DIR, f'{a.ctrl}_{time.strftime("%Y%m%d_%H%M%S")}_{"-".join(map(str, active))}')
 
-    def torque_cmd(q, dq, qd, vd, integ, fb=1.0):
-        """fb: 되먹임(비례·적분·미분) 항에 곱하는 배율 (시작할 때 0 → 1)."""
+    def torque_cmd(q, dq, qd, vd, ad, integ, fb=1.0):
+        """(토크 4개, 기록용 4개). fb: 되먹임 항에 곱하는 배율 (시작할 때 0 → 1).
+        PID 기록용 = 중력 토크, SMC 기록용 = 강건항 τ_r."""
+        fbv = fb if isinstance(fb, list) else [fb] * 4
+        if a.ctrl == 'smc':
+            return smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fbv, a.decouple)
         g = [0.0] * 4 if a.no_gravity else gravity_torque(q)
         tau = []
         for k in range(4):
             e, de = qd[k] - q[k], vd[k] - dq[k]
-            f = fb[k] if isinstance(fb, list) else fb
-            tau.append(g[k] + f * (kp[k] * e + ki[k] * integ[k] + kd[k] * de))
+            tau.append(g[k] + fbv[k] * (kp[k] * e + ki[k] * integ[k] + kd[k] * de))
         return tau, g
 
     switched, rows, dts, comms = [], [], [], []
@@ -169,7 +224,7 @@ def main():
             if not (orig[i]['operating_mode'] == MODE_POSITION and orig[i]['torque_enable'] == 1):
                 hold_position(bus, i, MODE_POSITION)
         q_now = read_q(bus)
-        tau0, _ = torque_cmd(q_now, [0.0] * 4, q_now, [0.0] * 4, integ)
+        tau0, _ = torque_cmd(q_now, [0.0] * 4, q_now, [0.0] * 4, [0.0] * 4, integ)
         # 위팔(ID 12)은 팔 전체 무게를 버티므로 가장 마지막에 바꿔서 바꾸자마자 바로 되먹임이 붙게 한다
         order = sorted(range(4), key=lambda k: (ARM_IDS[k] in no_ramp, k))
         for k in order:
@@ -225,10 +280,10 @@ def main():
             cur = [s16(gsr.getData(i, 126, 2)) for i in ARM_IDS]
             dq = [s32(gsr.getData(i, 128, 4)) * VEL_UNIT_RADS for i in ARM_IDS]
             q = [raw_to_rad(s32(gsr.getData(i, 132, 4))) for i in ARM_IDS]
-            qd, vd = ref(t)
+            qd, vd, ad = ref(t)
 
             for k in range(4):
-                if ARM_IDS[k] in active and ki[k] > 0:
+                if a.ctrl == 'pid' and ARM_IDS[k] in active and ki[k] > 0:
                     integ[k] += (qd[k] - q[k]) * dt_s
                     lim = a.i_max / ki[k]
                     integ[k] = max(-lim, min(lim, integ[k]))
@@ -239,7 +294,7 @@ def main():
                 dq_f = [dq_f[k] + alpha * (dq[k] - dq_f[k]) for k in range(4)]
             ramp = min(1.0, t / a.gain_ramp) if a.gain_ramp > 0 else 1.0
             fb = [1.0 if ARM_IDS[k] in no_ramp else ramp for k in range(4)]
-            tau, g = torque_cmd(q, dq_f, qd, vd, integ, fb)
+            tau, g = torque_cmd(q, dq_f, qd, vd, ad, integ, fb)
             goal_raw = [0] * 4
             for k, i in enumerate(ARM_IDS):
                 if i in active:
@@ -280,7 +335,8 @@ def main():
 
     header = (['t'] + [f'qd{j}' for j in range(1, 5)] + [f'q{j}' for j in range(1, 5)]
               + [f'dq{j}' for j in range(1, 5)] + [f'I{j}_mA' for j in range(1, 5)]
-              + [f'goal{j}_mA' for j in range(1, 5)] + [f'G{j}' for j in range(1, 5)])
+              + [f'goal{j}_mA' for j in range(1, 5)]
+              + [(f'R{j}' if a.ctrl == 'smc' else f'G{j}') for j in range(1, 5)])
     with open(base + '.csv', 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(header)
