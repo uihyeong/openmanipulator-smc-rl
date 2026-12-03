@@ -14,6 +14,14 @@
   # 아래팔만 0.3 rad를 6초 동안 5차 다항식으로 갔다가 되돌아오기
   python3 pid_control.py --joints 13 --delta 0,0,0.3,0 --T 6
 
+10차 추가 (기본값이면 9차와 똑같이 동작)
+  --payload 0.1   가상 물체 [kg]. 물체 무게만큼의 중력 토크를 모터 명령에서 뺀다(팔이 그만큼 무거워진 것과 같음).
+                  제어기는 모른다(PID 중력 보상, SMC 모델 모두 0 g). 시작 후 --payload-start 초부터 --payload-ramp 초 동안 서서히 켠다.
+                  물체의 관성(무게에 따른 휘청임)은 들어가지 않고 중력만 들어간다.
+  --smc-ki        SMC 에 적분 항 Ki·∫e 를 더한다 (관절별, --i-max 로 제한). 마찰·물체 무게로 남는 오차를 줄이는 플랜 B.
+  --k123          K1,K2,K3 3개(네 관절 공통) 또는 12개(joint1 의 K1,K2,K3, joint2 의 ..., 관절별). 강화학습 게인용.
+  --tag           기록 파일 이름 끝에 붙는 이름 (run10.py 가 결과를 찾을 때 씀)
+
 안전장치
   - 시작 위치에서 바로 PID를 건다(이 스크립트는 위치 제어 이동을 하지 않는다). 자세 맞추기는 current_control.py --move.
   - 전환 순간 Goal Current 를 중력 보상 전류로 미리 써 둔다(처짐 방지).
@@ -62,9 +70,10 @@ def smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fb=(1.0, 1.0, 1.0, 1.0), decoup
     k2sat, phi: 7차 경계층 강건항 K2·sat(S/φ) [N·m] (M 을 곱하지 않음). λ = K4 이고 k2sat 를 켜면 7차 SMC 식과 같다
       (smc_law.smc7, 7차는 k1 = λ). 0 이면 꺼짐."""
     M, h = dyn(q, dq)
-    k1, k2, k3 = k123
+    kk = k123 if isinstance(k123[0], (list, tuple)) else [k123] * 4    # 관절별 (K1, K2, K3)
     inner, r, sw = [], [], []
     for k in range(4):
+        k1, k2, k3 = kk[k]
         e, de = qd[k] - q[k], vd[k] - dq[k]
         S = de + lam[k] * e
         tS = math.tanh(S)
@@ -106,7 +115,14 @@ def main():
                     help='SMC: joint1~4 7차 경계층 강건항 K2 [N·m] (M 을 곱하지 않음, 0 이면 꺼짐). 9차 측정 마찰: 위팔 약 0.29, 아래팔 약 0.18 N·m')
     ap.add_argument('--phi', default='',
                     help='SMC: joint1~4 경계층 폭 φ [rad/s]. 비우면 7차 설계 규칙 φ = 6·K2·주기 / (경로 위 M_ii 최솟값)')
-    ap.add_argument('--k123', default='0,0,0', help='SMC: K1, K2, K3 (네 관절 공통, 8차 고정 게인은 0,0,0)')
+    ap.add_argument('--k123', default='0,0,0',
+                    help='SMC: K1, K2, K3 3개(네 관절 공통, 8차 고정 게인은 0,0,0) 또는 12개(관절별 K1,K2,K3 순서로 joint1∼4)')
+    ap.add_argument('--smc-ki', default='0,0,0,0', help='SMC: joint1∼4 적분 게인 [N·m/(rad·s)] (0 이면 꺼짐, --i-max 로 제한)')
+    ap.add_argument('--payload', type=float, default=0.0,
+                    help='가상 물체 [kg] (0∼0.2). 물체 중력 토크를 모터 명령에서 뺀다. 제어기는 모른다')
+    ap.add_argument('--payload-start', type=float, default=None, help='가상 물체를 켜기 시작하는 시각 [s] (기본: --gain-ramp 값)')
+    ap.add_argument('--payload-ramp', type=float, default=0.5, help='가상 물체를 0에서 다 켜기까지 걸리는 시간 [s]')
+    ap.add_argument('--tag', default='', help='기록 파일 이름 끝에 붙일 이름 (영문, 숫자, _ 만)')
     ap.add_argument('--kp', default='3,3,3,1.5', help='joint1~4 Kp [N·m/rad]')
     ap.add_argument('--ki', default='2,2,2,1', help='joint1~4 Ki [N·m/(rad·s)]')
     ap.add_argument('--kd', default='0.1,0.1,0.1,0.05', help='joint1~4 Kd [N·m·s/rad]')
@@ -143,14 +159,30 @@ def main():
     lim_ma = [float(x) for x in a.limit_ma.split(',')]
     if len(lim_ma) == 1:
         lim_ma = lim_ma * 4
-    if len(lim_ma) != 4 or not all(0 < x <= 700 for x in lim_ma):
-        sys.exit('--limit-ma 는 값 1개 또는 4개, 각각 0 초과 700 이하')
-    lam, k4, k123 = floats(a.lam, 4, '--lam'), floats(a.k4, 4, '--k4'), floats(a.k123, 3, '--k123')
+    # 9차는 450∼650 mA. 10차 물체 조건은 위팔 중력만 0 g 약 410, 100 g 약 610 mA 라서 위팔 900 까지 허용
+    if len(lim_ma) != 4 or not all(0 < x <= 1000 for x in lim_ma):
+        sys.exit('--limit-ma 는 값 1개 또는 4개, 각각 0 초과 1000 이하')
+    lam, k4 = floats(a.lam, 4, '--lam'), floats(a.k4, 4, '--k4')
+    k123_flat = [float(x) for x in a.k123.split(',')]
+    if len(k123_flat) == 3:
+        k123 = tuple(k123_flat)
+    elif len(k123_flat) == 12:
+        k123 = [tuple(k123_flat[3 * k:3 * k + 3]) for k in range(4)]
+    else:
+        sys.exit('--k123 는 3개 또는 12개')
+    smc_ki = floats(a.smc_ki, 4, '--smc-ki')
     if a.ctrl == 'pid' and (max(kp) > 20 or max(ki) > 20 or max(kd) > 1):
         sys.exit('게인이 너무 크다 (Kp, Ki ≤ 20, Kd ≤ 1)')
     if a.ctrl == 'smc' and (min(lam) <= 0 or max(lam) > 150 or min(k4) < 0 or max(k4) > 250
-                            or min(k123) < 0 or max(k123) > 100):
-        sys.exit('SMC 게인 범위 밖 (8차 강화학습 범위: λ 10∼150, K1∼K3 0∼100, K4 0∼250)')
+                            or min(k123_flat) < 0 or max(k123_flat) > 100 or min(smc_ki) < 0 or max(smc_ki) > 20):
+        sys.exit('SMC 게인 범위 밖 (8차 강화학습 범위: λ 10∼150, K1∼K3 0∼100, K4 0∼250 / 적분 0∼20)')
+    if not 0 <= a.payload <= 0.2:
+        sys.exit('--payload 는 0∼0.2 kg')
+    p_start = a.gain_ramp if a.payload_start is None else a.payload_start
+    if a.payload > 0 and p_start + a.payload_ramp > a.hold_before:
+        sys.exit(f'가상 물체가 움직이기 전에 다 켜지도록 --hold-before 를 {p_start + a.payload_ramp:.1f}초 이상으로')
+    if a.tag and not all(c.isalnum() or c == '_' for c in a.tag):
+        sys.exit('--tag 는 영문, 숫자, _ 만')
     if ros_driver_running():
         sys.exit('ros2_control_node(hardware.launch.py)가 실행 중이다. 먼저 끈다.')
 
@@ -219,19 +251,33 @@ def main():
               + str([round(Mz[k][k] * (lam[k] + k4[k]), 3) for k in range(4)]) + ')')
     gains_txt = '' if a.ctrl == 'smc' else f'Kp {kp}, Ki {ki}, Kd {kd}, '
     print(f'{a.ctrl.upper()}: ID {active}, {gains_txt}속도 필터 {a.vel_filter}s, 게인 서서히 {a.gain_ramp}s(ID {sorted(no_ramp)} 제외), kt {a.kt}, 중력 보상 {not a.no_gravity}, 상한 {[int(x) for x in lim_ma]} mA')
+    if a.ctrl == 'smc' and max(smc_ki) > 0:
+        print(f'SMC 적분 항: Ki {smc_ki}, 최대 {a.i_max} N·m')
+    if a.payload > 0:
+        print(f'가상 물체 {a.payload * 1000:.0f} g: {p_start:.1f}초부터 {a.payload_ramp:.1f}초 동안 켬 (제어기는 모름, 움직이기 시작 {a.hold_before:.1f}초)')
     print(f'위치로 붙잡을 관절: ID {others}. 오차 {math.degrees(a.err_guard):.1f}°, 속도 {a.vel_guard} rad/s, 목표 속도와 차이 {a.vel_err_guard} rad/s 넘으면 정지')
     if not a.yes:
         input('준비되면 Enter (취소는 Ctrl-C)')
 
     os.makedirs(LOG_DIR, exist_ok=True)
-    base = os.path.join(LOG_DIR, f'{a.ctrl}_{time.strftime("%Y%m%d_%H%M%S")}_{"-".join(map(str, active))}')
+    base = os.path.join(LOG_DIR, f'{a.ctrl}_{time.strftime("%Y%m%d_%H%M%S")}_{"-".join(map(str, active))}'
+                        + (f'_{a.tag}' if a.tag else ''))
+
+    def payload_torque(q, t):
+        """가상 물체의 중력 토크 [N·m] 4개 (모터 명령에서 뺄 값). 시작 후 서서히 켠다."""
+        if a.payload <= 0:
+            return [0.0] * 4
+        sc = min(1.0, max(0.0, (t - p_start) / a.payload_ramp)) if a.payload_ramp > 0 else float(t >= p_start)
+        g1, g0 = gravity_torque(q, a.payload * sc), gravity_torque(q)
+        return [g1[k] - g0[k] for k in range(4)]
 
     def torque_cmd(q, dq, qd, vd, ad, integ, fb=1.0):
         """(토크 4개, 기록용 4개). fb: 되먹임 항에 곱하는 배율 (시작할 때 0 → 1).
         PID 기록용 = 중력 토크, SMC 기록용 = 강건항 τ_r."""
         fbv = fb if isinstance(fb, list) else [fb] * 4
         if a.ctrl == 'smc':
-            return smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fbv, a.decouple, k2sat, phi)
+            tau, tau_r = smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fbv, a.decouple, k2sat, phi)
+            return [tau[k] + fbv[k] * smc_ki[k] * integ[k] for k in range(4)], tau_r
         g = [0.0] * 4 if a.no_gravity else gravity_torque(q)
         tau = []
         for k in range(4):
@@ -307,9 +353,10 @@ def main():
             qd, vd, ad = ref(t)
 
             for k in range(4):
-                if a.ctrl == 'pid' and ARM_IDS[k] in active and ki[k] > 0:
+                kik = ki[k] if a.ctrl == 'pid' else smc_ki[k]
+                if ARM_IDS[k] in active and kik > 0:
                     integ[k] += (qd[k] - q[k]) * dt_s
-                    lim = a.i_max / ki[k]
+                    lim = a.i_max / kik
                     integ[k] = max(-lim, min(lim, integ[k]))
             if dq_f is None or a.vel_filter <= 0:
                 dq_f = list(dq)
@@ -319,6 +366,8 @@ def main():
             ramp = min(1.0, t / a.gain_ramp) if a.gain_ramp > 0 else 1.0
             fb = [1.0 if ARM_IDS[k] in no_ramp else ramp for k in range(4)]
             tau, g = torque_cmd(q, dq_f, qd, vd, ad, integ, fb)
+            vp = payload_torque(q, t)
+            tau = [tau[k] - vp[k] for k in range(4)]      # 가상 물체: 팔이 그만큼 무거워진 것과 같음
             goal_raw = [0] * 4
             for k, i in enumerate(ARM_IDS):
                 if i in active:
@@ -329,7 +378,8 @@ def main():
             comms.append((time.perf_counter() - c0) * 1000)
             rows.append([f'{t:.4f}'] + [f'{x:.5f}' for x in qd] + [f'{x:.5f}' for x in q]
                         + [f'{x:.4f}' for x in dq] + [f'{x * CURRENT_UNIT_MA:.1f}' for x in cur]
-                        + [f'{x * CURRENT_UNIT_MA:.1f}' for x in goal_raw] + [f'{x:.4f}' for x in g])
+                        + [f'{x * CURRENT_UNIT_MA:.1f}' for x in goal_raw] + [f'{x:.4f}' for x in g]
+                        + [f'{x:.4f}' for x in vp])
 
             # 안전장치
             for k, i in enumerate(ARM_IDS):
@@ -360,7 +410,8 @@ def main():
     header = (['t'] + [f'qd{j}' for j in range(1, 5)] + [f'q{j}' for j in range(1, 5)]
               + [f'dq{j}' for j in range(1, 5)] + [f'I{j}_mA' for j in range(1, 5)]
               + [f'goal{j}_mA' for j in range(1, 5)]
-              + [(f'R{j}' if a.ctrl == 'smc' else f'G{j}') for j in range(1, 5)])
+              + [(f'R{j}' if a.ctrl == 'smc' else f'G{j}') for j in range(1, 5)]
+              + [f'V{j}' for j in range(1, 5)])      # V: 가상 물체 중력 토크 (모터 명령에서 뺀 값)
     with open(base + '.csv', 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(header)
@@ -374,8 +425,20 @@ def main():
             e = [math.degrees(float(r[1 + k]) - float(r[5 + k])) for r in rows]
             ae = [abs(x) for x in e]
             st = {'mean_abs': sum(ae) / len(ae), 'max_abs': max(ae), 'final': e[-1]}
+            # 10차: 움직이는 구간 오차, 전류 명령 한 주기 변화량 평균, 전류 상한에 닿은 비율
+            mv = [abs(x) for x, r in zip(e, rows)
+                  if t_go <= float(r[0]) < t_arrive or (not a.no_return and t_back <= float(r[0]) < t_back + a.T)]
+            gl = [float(r[17 + k]) for r in rows]
+            st['moving_mean_abs'] = sum(mv) / len(mv) if mv else None
+            st['dcur_mean_ma'] = sum(abs(gl[n] - gl[n - 1]) for n in range(1, len(gl))) / max(1, len(gl) - 1)
+            st['sat_ratio'] = sum(abs(x) >= lim_ma[k] - 3 for x in gl) / len(gl)
             summary['error_deg'][f'joint{k + 1}'] = st
-            print(f'joint{k + 1} 오차: 평균 {st["mean_abs"]:.2f}°, 최대 {st["max_abs"]:.2f}°, 마지막 {st["final"]:+.2f}°')
+            print(f'joint{k + 1} 오차: 평균 {st["mean_abs"]:.2f}°, 최대 {st["max_abs"]:.2f}°, 마지막 {st["final"]:+.2f}°'
+                  + (f', 움직이는 구간 {st["moving_mean_abs"]:.2f}°' if mv else '')
+                  + f', 전류 변화 {st["dcur_mean_ma"]:.1f} mA/주기, 상한 닿음 {100 * st["sat_ratio"]:.0f}%')
+    if summary['error_deg']:
+        summary['mean4_deg'] = sum(v['mean_abs'] for v in summary['error_deg'].values()) / len(summary['error_deg'])
+        print(f'관절 평균 오차 {summary["mean4_deg"]:.2f}°')
     with open(base + '_settings.json', 'w') as f:
         json.dump({'args': vars(a), 'original': orig, 'q_start': q_start, **summary}, f, indent=1)
     print(f'기록: {base}.csv')

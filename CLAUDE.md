@@ -150,6 +150,13 @@ for line in open('gravity_check.txt'):
 - 실제 로봇 SMC 스크립트는 `pid_control.py` 구조(전환, 안전장치, 기록)를 그대로 두고 토크 계산 부분만 `smc_law.smc8`로 바꿔 만든다.
 - 시뮬레이션 게인을 그대로 쓰지 않는다. 시작 게인은 `SMC.md` 4절을 본다.
 
+## 9-2. 10차 실험 (2026-12-03 추가)
+
+- 순서, 플랜 B, 기록할 것은 `10차_실험_안내.md`에 있다. 먼저 그 파일을 읽는다.
+- 실행은 `python3 run10.py main`(필수: 물체 0 / 50 / 100 g에서 PID, SMC)이다. 멈추면 플랜 B를 차례로 제안한다.
+- 물체는 가상 물체다(`pid_control.py --payload`, 중력만, 제어기는 모름).
+- 결과표는 `python3 run10.py table`로 만든다. 기록은 9차처럼 `10차_기록.md`에 시간순으로 적는다.
+
 ## 10. 아직 확인 안 된 것
 
 - humble 브랜치의 `update_rate` 값(jazzy는 100 Hz였음)
