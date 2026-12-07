@@ -108,9 +108,10 @@ def variant(name, payload):
     if name in ('smc_rlt', 'smc_rlt_low', 'smc_dkt', 'smc_dkt_low', 'smc_dkj', 'smc_dkj_low'):
         sc = 0.75 if name.endswith('_low') else 1.0
         pre = {'smc_dkt': 'dk_', 'smc_dkj': 'dkj_'}.get(name.replace('_low', ''), '')
-        csv_path = os.path.join(HERE, 'rl_gains', f'rl_gains_{pre}{int(round(payload * 1000))}g.csv')
+        tg = 50 if pre else int(round(payload * 1000))    # 이동규 10차 표는 50 g 표만 있음 (0 g 에서도 50 g 표를 씀)
+        csv_path = os.path.join(HERE, 'rl_gains', f'rl_gains_{pre}{tg}g.csv')
         who = {'dk_': '이동규 10차', 'dkj_': '이동규 10차 손목 1000회'}.get(pre, '최의형 8차')
-        return (f'SMC {who} 강화학습 시간별 게인 ({payload * 1000:.0f} g 표, 0.1초마다 바뀜, 배율 x{sc:g})',
+        return (f'SMC {who} 강화학습 시간별 게인 ({tg} g 표, 0.1초마다 바뀜, 배율 x{sc:g})',
                 ['--ctrl', 'smc', '--gain-csv', csv_path,
                  '--gain-scale', ','.join(f'{sc * x / SIM_FIXED:g}' for x in REAL_FIXED), '--decouple'])
     return VARIANTS[name]
@@ -170,6 +171,7 @@ def extra_steps(p):
         S('E100rlt', 0.1, 'smc_rlt', 3.0, FB_RLT, '강화학습 시간별 게인 (시뮬레이션 100 g)'),
         S('E0dk', 0.0, 'smc_dk', 3.0, FB_DK, '이동규 강화학습이 0 g 에서 고른 평균 게인 (K2 13∼14, K4 약 80)'),
         S('E50dk', 0.05, 'smc_dk', 3.0, FB_DK, '이동규 강화학습 0 g 과 100 g 평균 게인의 중간'),
+        S('E0dkt', 0.0, 'smc_dkt', 3.0, FB_DKT, '이동규 10차 50 g 표를 0 g 에서 (0 g 표는 없음, 무게가 학습 때와 다를 때)'),
         S('E50dkt', 0.05, 'smc_dkt', 3.0, FB_DKT, '이동규 10차 강화학습이 이 경로 50 g 에서 0.1초마다 고른 게인 (dg_week10)'),
         S('E50dkj', 0.05, 'smc_dkj', 3.0, FB_DKJ, '이동규 10차 강화학습 (손목, 1000 에피소드) 이 경로 50 g 시간별 게인 (dg_week10/rl_gains_50g_J4_1000ep.csv)'),
         S(f'E{t}k2', p, 'smc_k2', 6.0, FB_K2, '7차 강건항, 6초 경로 (9차에서 3초는 정지)'),
