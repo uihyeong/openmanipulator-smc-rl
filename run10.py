@@ -60,17 +60,24 @@ RL_MEAN = {0.0: (118.6, 0.4, 1.2, 3.3, 74.3), 0.1: (117.5, 3.0, 3.2, 20.4, 69.7)
 SIM_FIXED = 100.0                       # 8차 시뮬레이션 고정 게인 λ = K4 = 100
 REAL_FIXED = (10.0, 20.0, 30.0, 100.0)  # 9차 실제 로봇 완주 게인 λ = K4 (관절별)
 
+# 이동규 8차 강화학습(DDPG, 매끄럽게 한 정책) 무게별 평균 게인: λ, K1, K2, K3, K4
+# 강화학습은 K2(0∼30), K4(20∼100)만 고르고 λ 40, K1 50, K3 0, K2 지수 1 은 고정.
+# Week8_Evaluation_Smoothing.mat 의 외란 30% + 모델 오차 조건, 15초 사인 경로에서 0.1초마다 고른 150개 값의 평균 (최의형 표와 같은 외란 30% 조건)
+DK_MEAN = {0.0: (40.0, 50.0, 14.21, 0.0, 78.47), 0.1: (40.0, 50.0, 13.47, 0.0, 79.65), 0.2: (40.0, 50.0, 9.95, 0.0, 76.79)}
+DK_ALPHA = 1.0
 
-def rl_gains(payload, scale=1.0):
+
+def rl_gains(payload, scale=1.0, table=None):
     """시뮬레이션 강화학습 평균 게인을 실제 로봇으로 옮김. 관절별 배율 c = 실제 고정 게인 / 시뮬레이션 고정 게인
     (0.1 / 0.2 / 0.3 / 1.0)을 다섯 게인에 모두 곱한다. 시뮬레이션 고정 게인이 9차 실제 완주 게인으로 바뀌는 배율이다.
     무게 사이 값은 직선으로 잇는다. (λ 4개, K4 4개, K1∼K3 12개)"""
-    ks = sorted(RL_MEAN)
+    table = RL_MEAN if table is None else table
+    ks = sorted(table)
     p = min(max(payload, ks[0]), ks[-1])
     for lo, hi in zip(ks, ks[1:]):
         if lo <= p <= hi:
             w = (p - lo) / (hi - lo)
-            g = [RL_MEAN[lo][i] * (1 - w) + RL_MEAN[hi][i] * w for i in range(5)]
+            g = [table[lo][i] * (1 - w) + table[hi][i] * w for i in range(5)]
             break
     c = [scale * x / SIM_FIXED for x in REAL_FIXED]
     lam = [round(c[j] * g[0], 2) for j in range(4)]
@@ -79,10 +86,13 @@ def rl_gains(payload, scale=1.0):
     return lam, k4, k123
 
 
-def rl_args(payload, scale=1.0):
-    lam, k4, k123 = rl_gains(payload, scale)
+def rl_args(payload, scale=1.0, table=None):
+    lam, k4, k123 = rl_gains(payload, scale, table)
     j = lambda v: ','.join(f'{x:g}' for x in v)
-    return ['--ctrl', 'smc', '--lam', j(lam), '--k4', j(k4), '--k123', j(k123), '--decouple']
+    args = ['--ctrl', 'smc', '--lam', j(lam), '--k4', j(k4), '--k123', j(k123), '--decouple']
+    if table is DK_MEAN:
+        args += ['--k2-alpha', f'{DK_ALPHA:g}']
+    return args
 
 
 def variant(name, payload):
@@ -90,6 +100,11 @@ def variant(name, payload):
         return (f'SMC 강화학습 평균 게인 ({payload * 1000:.0f} g 값, 실제 로봇 배율 0.1/0.2/0.3/1)', rl_args(payload))
     if name == 'smc_rl_low':
         return (f'SMC 강화학습 평균 게인 x0.75 ({payload * 1000:.0f} g 값)', rl_args(payload, 0.75))
+    if name == 'smc_dk':
+        return (f'SMC 이동규 강화학습 평균 게인 ({payload * 1000:.0f} g 값, 실제 로봇 배율 0.1/0.2/0.3/1, K2 지수 1)',
+                rl_args(payload, table=DK_MEAN))
+    if name == 'smc_dk_low':
+        return (f'SMC 이동규 강화학습 평균 게인 x0.75 ({payload * 1000:.0f} g 값)', rl_args(payload, 0.75, DK_MEAN))
     if name in ('smc_rlt', 'smc_rlt_low'):
         sc = 1.0 if name == 'smc_rlt' else 0.75
         csv_path = os.path.join(HERE, 'rl_gains', f'rl_gains_{int(round(payload * 1000))}g.csv')
@@ -116,6 +131,8 @@ FB_RL = [('again', None, '같은 설정 한 번 더'),
          ('smc_rl', 6.0, '6초 경로')]
 FB_RLT = [('again', None, '같은 설정 한 번 더'),
           ('smc_rlt_low', None, '강화학습 시간별 게인을 0.75배로')]   # 게인 표가 3초 경로용이라 6초 플랜 B 는 없음
+FB_DK = [('again', None, '같은 설정 한 번 더'),
+         ('smc_dk_low', None, '이동규 강화학습 게인을 0.75배로')]
 FB_K2 = [('again', None, '같은 설정 한 번 더'),
          ('smc', 6.0, '강건항 빼고 6초 (강건항 탓인지 가르기)')]
 
@@ -145,6 +162,8 @@ def extra_steps(p):
         S('E0rlt', 0.0, 'smc_rlt', 3.0, FB_RLT, '강화학습이 이 경로에서 0.1초마다 고른 게인 (시뮬레이션 0 g)'),
         S('E50rlt', 0.05, 'smc_rlt', 3.0, FB_RLT, '강화학습 시간별 게인 (시뮬레이션 50 g)'),
         S('E100rlt', 0.1, 'smc_rlt', 3.0, FB_RLT, '강화학습 시간별 게인 (시뮬레이션 100 g)'),
+        S('E0dk', 0.0, 'smc_dk', 3.0, FB_DK, '이동규 강화학습이 0 g 에서 고른 평균 게인 (K2 13∼14, K4 약 80)'),
+        S('E50dk', 0.05, 'smc_dk', 3.0, FB_DK, '이동규 강화학습 0 g 과 100 g 평균 게인의 중간'),
         S(f'E{t}k2', p, 'smc_k2', 6.0, FB_K2, '7차 강건항, 6초 경로 (9차에서 3초는 정지)'),
         S(f'E{t}p6', p, 'pid', 6.0, FB_PID, '위 6초 실행과 비교할 PID 6초'),
     ]
@@ -332,9 +351,9 @@ def check():
         print(f'   {m * 1000:5.0f} g: ' + ' / '.join(f'{pk[k]:4.0f}{flag[k]}' for k in range(4)))
     M0, _ = dyn([0.0] * 4, [0.0] * 4)
     print('\n2) SMC 변형별 0 자세 유효 비례 / 미분 게인 (PID 9차: 비례 3/8/8/4, 미분 0.1/0.1/0.1/0.05)')
-    for name in ('smc', 'smc_low', 'smc_rl@0', 'smc_rl@50', 'smc_rl@100'):
+    for name in ('smc', 'smc_low', 'smc_rl@0', 'smc_rl@50', 'smc_rl@100', 'smc_dk@0', 'smc_dk@50'):
         if '@' in name:
-            lam, k4, _ = rl_gains(int(name.split('@')[1]) / 1000)
+            lam, k4, _ = rl_gains(int(name.split('@')[1]) / 1000, table=DK_MEAN if name.startswith('smc_dk') else None)
         else:
             args = VARIANTS[name][1]
             lam = [float(x) for x in args[args.index('--lam') + 1].split(',')]
@@ -455,7 +474,7 @@ def main():
     ap.add_argument('--redo', action='store_true', help='이미 끝난 단계도 다시')
     ap.add_argument('--payload', type=float, default=0.1, help='extra 에 쓸 물체 [kg] (main 에서 100 g 이 안 되면 0.05)')
     ap.add_argument('--real-payload', action='store_true', help='가상 물체 대신 실제 물체를 집게에 달고 함 (--payload 를 안 넘김)')
-    ap.add_argument('--variant', help='one: 설정 이름 (' + ', '.join(list(VARIANTS) + ['smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low']) + ')')
+    ap.add_argument('--variant', help='one: 설정 이름 (' + ', '.join(list(VARIANTS) + ['smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low', 'smc_dk', 'smc_dk_low']) + ')')
     ap.add_argument('--T', type=float, help='one: 경로 시간 [s]')
     ap.add_argument('--n', type=int, default=2, help='repeat: 반복 횟수')
     ap.add_argument('--extra', default='', help='one: pid_control.py 에 더 넘길 인자, 예: --extra="--limit-ma 450,1000,700,450"')
@@ -478,7 +497,7 @@ def main():
         if a.step not in steps:
             sys.exit('단계 이름: ' + ', '.join(steps))
         s = dict(steps[a.step], real=a.real_payload)
-        if a.variant and a.variant not in VARIANTS and a.variant not in ('smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low'):
+        if a.variant and a.variant not in VARIANTS and a.variant not in ('smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low', 'smc_dk', 'smc_dk_low'):
             sys.exit('--variant 이름이 없다')
         run_step(s, load_progress(), a.yes, a.variant, a.T, shlex.split(a.extra))
     elif a.cmd == 'repeat':
