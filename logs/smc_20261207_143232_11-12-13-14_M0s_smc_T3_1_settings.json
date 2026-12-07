@@ -1,0 +1,72 @@
+{
+ "args": {
+  "joints": "11,12,13,14",
+  "delta": "0.8,0.4,-0.5,0.6",
+  "T": 3.0,
+  "hold_before": 3.0,
+  "hold_mid": 2.0,
+  "hold_after": 2.0,
+  "no_return": false,
+  "ctrl": "smc",
+  "lam": "10,20,30,100",
+  "k4": "10,20,30,100",
+  "decouple": true,
+  "k2sat": "0,0,0,0",
+  "phi": "",
+  "k123": "0,0,0",
+  "gain_csv": "",
+  "gain_scale": "0.1,0.2,0.3,1.0",
+  "smc_ki": "0,0,0,0",
+  "payload": 0.0,
+  "payload_start": null,
+  "payload_ramp": 0.5,
+  "tag": "M0s_smc_T3_1",
+  "kp": "3,3,3,1.5",
+  "ki": "2,2,2,1",
+  "kd": "0.1,0.1,0.1,0.05",
+  "i_max": 0.2,
+  "kt": 1.5,
+  "no_gravity": false,
+  "limit_ma": "450,900,650,450",
+  "err_guard": 0.15,
+  "vel_guard": 1.5,
+  "vel_err_guard": 0.8,
+  "vel_filter": 0.03,
+  "gain_ramp": 1.0,
+  "no_ramp": "12,13",
+  "period": 0.01,
+  "yes": true
+ },
+ "original": {
+  "11": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "12": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "13": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "14": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  }
+ },
+ "q_start": [
+  -0.0015339807878858025,
+  0.02914563496982714,
+  0.024543692606170175,
+  0.006135923151542766
+ ],
+ "reason": "\uc624\ub958: ID 12 write 102=65425: [TxRxResult] There is no status packet!",
+ "loop_dt_ms": {},
+ "comm_ms": {},
+ "error_deg": {}
+}

@@ -42,7 +42,7 @@ from dynamixel_sdk import COMM_SUCCESS, GroupSyncRead, GroupSyncWrite
 from current_control import (ADDR_CURRENT_LIMIT, ADDR_GOAL_CURRENT, ADDR_OPERATING_MODE,
                              ADDR_PRESENT_CURRENT, ADDR_TORQUE_ENABLE, ARM_IDS, CURRENT_UNIT_MA,
                              JOINT_LIMITS, LOG_DIR, MODE_CURRENT, MODE_POSITION, READ_LEN,
-                             VEL_UNIT_RADS, Bus, fmt_stats, hold_position, latency_timer,
+                             VEL_UNIT_RADS, Bus, fmt_stats, hold_position, latency_timer, read_retry, write_retry,
                              ma_to_raw, raw_to_rad, read_q, ros_driver_running, s16, s32, stats_ms)
 from omx_dynamics import dyn
 from omx_gravity import gravity_torque
@@ -345,12 +345,13 @@ def main():
                 continue
             init_raw = max(-limit_raw[k], min(limit_raw[k], ma_to_raw(tau0[k] / a.kt * 1000)))
             print(f'  ID {i} 전류 제어 시작값 {init_raw * CURRENT_UNIT_MA:+.1f} mA')
-            bus.write(i, ADDR_TORQUE_ENABLE, 1, 0)
+            # 응답(status packet)이 빠져도 값을 확인하고 다시 쓴다 (2026-12-07 위팔 Goal Current 쓰기 응답이 빠져 시작 전에 멈춤)
+            write_retry(bus, i, ADDR_TORQUE_ENABLE, 1, 0)
             switched.append(i)
-            bus.write(i, ADDR_OPERATING_MODE, 1, MODE_CURRENT)
-            bus.write(i, ADDR_CURRENT_LIMIT, 2, limit_raw[k])
-            bus.write(i, ADDR_GOAL_CURRENT, 2, init_raw)
-            bus.write(i, ADDR_TORQUE_ENABLE, 1, 1)
+            write_retry(bus, i, ADDR_OPERATING_MODE, 1, MODE_CURRENT)
+            write_retry(bus, i, ADDR_CURRENT_LIMIT, 2, limit_raw[k])
+            write_retry(bus, i, ADDR_GOAL_CURRENT, 2, init_raw)
+            write_retry(bus, i, ADDR_TORQUE_ENABLE, 1, 1)
 
         gsr = GroupSyncRead(bus.port, bus.pk, ADDR_PRESENT_CURRENT, READ_LEN)
         for i in ARM_IDS:
@@ -447,11 +448,30 @@ def main():
         for i in switched:
             try:
                 bus.write(i, ADDR_GOAL_CURRENT, 2, 0)
-                hold_position(bus, i, orig[i]['operating_mode'], orig[i]['current_limit'])
-            except RuntimeError as e:
-                print(f'  [오류] ID {i} 복원 실패: {e}')
+            except RuntimeError:
+                pass    # 바로 토크를 끄고 위치 제어로 바꾸므로 실패해도 다음으로 간다
+            for n in range(3):      # hold_position 이 통째로 실패해도 다시 시도한다
+                try:
+                    hold_position(bus, i, orig[i]['operating_mode'], orig[i]['current_limit'])
+                    break
+                except RuntimeError as e:
+                    print(f'  [오류] ID {i} 복원 문제 ({n + 1}번째): {e}')
+                    if '토크는 켬' in str(e):
+                        break
         print(f'\n종료 이유: {reason}')
-        print('모든 관절 위치 제어로 지금 자리를 붙잡고 있음 (토크 켜짐, 자동으로 움직이지 않음)')
+        # 실제로 붙잡고 있는지 다시 읽어서 확인한다 (2026-12-07 아래팔 토크가 꺼진 채 남은 일 이후)
+        bad = []
+        for i in switched:
+            try:
+                te, md = read_retry(bus, i, ADDR_TORQUE_ENABLE, 1), read_retry(bus, i, ADDR_OPERATING_MODE, 1)
+                if (te, md) != (1, MODE_POSITION):
+                    bad.append(f'ID {i} 토크 {te} 모드 {md}')
+            except RuntimeError as e:
+                bad.append(f'ID {i} 상태 읽기 실패 ({e})')
+        if bad:
+            print('  [위험] 붙잡지 못한 관절: ' + ', '.join(bad) + '. 팔을 받치고 상태를 확인한다.')
+        else:
+            print('모든 관절 위치 제어로 지금 자리를 붙잡고 있음 (토크 켜짐 확인, 자동으로 움직이지 않음)')
 
     header = (['t'] + [f'qd{j}' for j in range(1, 5)] + [f'q{j}' for j in range(1, 5)]
               + [f'dq{j}' for j in range(1, 5)] + [f'I{j}_mA' for j in range(1, 5)]

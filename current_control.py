@@ -124,21 +124,63 @@ class Bus:
         self.port.closePort()
 
 
+def read_retry(bus, dxl_id, addr, size, tries=5):
+    """읽기. 응답이 빠지면 다시 읽는다."""
+    for n in range(tries):
+        try:
+            return bus.read(dxl_id, addr, size)
+        except RuntimeError:
+            if n == tries - 1:
+                raise
+            time.sleep(0.005)
+
+
+def write_retry(bus, dxl_id, addr, size, val, tries=5):
+    """쓰기. 응답(status packet)이 빠지면 값이 실제로 써졌는지 읽어 보고, 안 써졌으면 다시 쓴다.
+    2026-12-07: Current Limit 쓰기 응답이 한 번 빠져(값은 써졌음) 뒤의 토크 켜기를 건너뛰어 아래팔이 처졌다."""
+    want = val & ((1 << (8 * size)) - 1)
+    for n in range(tries):
+        try:
+            bus.write(dxl_id, addr, size, val)
+            return
+        except RuntimeError:
+            try:
+                if bus.read(dxl_id, addr, size) == want:
+                    print(f'  [알림] ID {dxl_id} write {addr} 응답이 빠졌지만 값은 써졌음')
+                    return
+            except RuntimeError:
+                pass
+            if n == tries - 1:
+                raise
+            time.sleep(0.005)
+
+
 def hold_position(bus, dxl_id, mode_back=MODE_POSITION, current_limit_back=None):
-    """토크 끔 → (모드·Current Limit 복원) → 목표 위치 = 현재 위치 → 토크 켬. 튀지 않게 목표 위치를 먼저 쓴다."""
-    bus.write(dxl_id, ADDR_TORQUE_ENABLE, 1, 0)
-    if bus.read(dxl_id, ADDR_OPERATING_MODE, 1) != mode_back:
-        bus.write(dxl_id, ADDR_OPERATING_MODE, 1, mode_back)
+    """토크 끔 → (모드·Current Limit 복원) → 목표 위치 = 현재 위치 → 토크 켬. 튀지 않게 목표 위치를 먼저 쓴다.
+    통신 응답이 빠져도 다시 시도하고, Current Limit 복원이 끝내 실패해도 토크는 반드시 다시 켠다."""
+    write_retry(bus, dxl_id, ADDR_TORQUE_ENABLE, 1, 0)
+    problems = []
+    try:
+        if read_retry(bus, dxl_id, ADDR_OPERATING_MODE, 1) != mode_back:
+            write_retry(bus, dxl_id, ADDR_OPERATING_MODE, 1, mode_back)
+    except RuntimeError as e:
+        problems.append(f'Operating Mode 복원 실패 ({e})')
     if current_limit_back is not None:
-        bus.write(dxl_id, ADDR_CURRENT_LIMIT, 2, current_limit_back)
-    pos = s32(bus.read(dxl_id, 132, 4))
-    bus.write(dxl_id, ADDR_GOAL_POSITION, 4, pos)
-    bus.write(dxl_id, ADDR_TORQUE_ENABLE, 1, 1)
+        try:
+            write_retry(bus, dxl_id, ADDR_CURRENT_LIMIT, 2, current_limit_back)
+        except RuntimeError as e:
+            problems.append(f'Current Limit 복원 실패 ({e})')
+    pos = s32(read_retry(bus, dxl_id, 132, 4))
+    write_retry(bus, dxl_id, ADDR_GOAL_POSITION, 4, pos)
+    write_retry(bus, dxl_id, ADDR_TORQUE_ENABLE, 1, 1)
+    if problems:
+        # 토크는 켜졌다. 모드가 위치 제어가 아니면 붙잡지 못하므로 호출한 쪽이 알리게 예외로 넘긴다.
+        raise RuntimeError(f'ID {dxl_id} 토크는 켬, ' + ', '.join(problems))
     return pos
 
 
 def read_q(bus):
-    return [raw_to_rad(s32(bus.read(i, 132, 4))) for i in ARM_IDS]
+    return [raw_to_rad(s32(read_retry(bus, i, 132, 4))) for i in ARM_IDS]
 
 
 def set_profile(bus, speed_rads, accel_raw=10):
