@@ -3,7 +3,7 @@
   python3 run10.py check            # 로봇 없이: 단계, 게인, 전류 예산, 예상 오차 확인 (먼저 한 번)
   python3 run10.py plan             # 단계별 실제 명령 출력
   python3 run10.py main             # 필수: 물체 0 / 50 / 100 g 에서 PID, SMC (원래 경로 3초)
-  python3 run10.py extra            # 선택: 100 g 에서 SMC 적분 항, 강화학습 평균 게인, 7차 강건항(6초)
+  python3 run10.py extra            # 선택: 100 g 에서 SMC 적분 항, 강화학습 평균 게인·시간별 게인(rl_gains/*.csv), 7차 강건항(6초)
   python3 run10.py repeat --n 2     # 선택: main 에서 끝까지 간 설정을 n번 더 (반복성)
   python3 run10.py one M100s --variant smc_low --T 6    # 한 단계를 원하는 설정으로 직접
   python3 run10.py one M100p --extra="--limit-ma 450,1000,700,450"   # pid_control.py 인자를 더 붙여서
@@ -90,6 +90,12 @@ def variant(name, payload):
         return (f'SMC 강화학습 평균 게인 ({payload * 1000:.0f} g 값, 실제 로봇 배율 0.1/0.2/0.3/1)', rl_args(payload))
     if name == 'smc_rl_low':
         return (f'SMC 강화학습 평균 게인 x0.75 ({payload * 1000:.0f} g 값)', rl_args(payload, 0.75))
+    if name in ('smc_rlt', 'smc_rlt_low'):
+        sc = 1.0 if name == 'smc_rlt' else 0.75
+        csv_path = os.path.join(HERE, 'rl_gains', f'rl_gains_{int(round(payload * 1000))}g.csv')
+        return (f'SMC 강화학습 시간별 게인 ({payload * 1000:.0f} g 표, 0.1초마다 바뀜, 배율 x{sc:g})',
+                ['--ctrl', 'smc', '--gain-csv', csv_path,
+                 '--gain-scale', ','.join(f'{sc * x / SIM_FIXED:g}' for x in REAL_FIXED), '--decouple'])
     return VARIANTS[name]
 
 
@@ -108,6 +114,8 @@ FB_SMC_I = [('again', None, '같은 설정 한 번 더'),
 FB_RL = [('again', None, '같은 설정 한 번 더'),
          ('smc_rl_low', None, '강화학습 게인을 0.75배로'),
          ('smc_rl', 6.0, '6초 경로')]
+FB_RLT = [('again', None, '같은 설정 한 번 더'),
+          ('smc_rlt_low', None, '강화학습 시간별 게인을 0.75배로')]   # 게인 표가 3초 경로용이라 6초 플랜 B 는 없음
 FB_K2 = [('again', None, '같은 설정 한 번 더'),
          ('smc', 6.0, '강건항 빼고 6초 (강건항 탓인지 가르기)')]
 
@@ -134,6 +142,9 @@ def extra_steps(p):
         S('E0rl', 0.0, 'smc_rl', 3.0, FB_RL, '강화학습이 0 g 에서 고른 평균 게인'),
         S('E50rl', 0.05, 'smc_rl', 3.0, FB_RL, '0 g 과 100 g 평균 게인의 중간'),
         S('E100rl', 0.1, 'smc_rl', 3.0, FB_RL, '강화학습이 100 g 에서 고른 평균 게인 (K3 가 0 g 의 약 6배)'),
+        S('E0rlt', 0.0, 'smc_rlt', 3.0, FB_RLT, '강화학습이 이 경로에서 0.1초마다 고른 게인 (시뮬레이션 0 g)'),
+        S('E50rlt', 0.05, 'smc_rlt', 3.0, FB_RLT, '강화학습 시간별 게인 (시뮬레이션 50 g)'),
+        S('E100rlt', 0.1, 'smc_rlt', 3.0, FB_RLT, '강화학습 시간별 게인 (시뮬레이션 100 g)'),
         S(f'E{t}k2', p, 'smc_k2', 6.0, FB_K2, '7차 강건항, 6초 경로 (9차에서 3초는 정지)'),
         S(f'E{t}p6', p, 'pid', 6.0, FB_PID, '위 6초 실행과 비교할 PID 6초'),
     ]
@@ -444,7 +455,7 @@ def main():
     ap.add_argument('--redo', action='store_true', help='이미 끝난 단계도 다시')
     ap.add_argument('--payload', type=float, default=0.1, help='extra 에 쓸 물체 [kg] (main 에서 100 g 이 안 되면 0.05)')
     ap.add_argument('--real-payload', action='store_true', help='가상 물체 대신 실제 물체를 집게에 달고 함 (--payload 를 안 넘김)')
-    ap.add_argument('--variant', help='one: 설정 이름 (' + ', '.join(list(VARIANTS) + ['smc_rl', 'smc_rl_low']) + ')')
+    ap.add_argument('--variant', help='one: 설정 이름 (' + ', '.join(list(VARIANTS) + ['smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low']) + ')')
     ap.add_argument('--T', type=float, help='one: 경로 시간 [s]')
     ap.add_argument('--n', type=int, default=2, help='repeat: 반복 횟수')
     ap.add_argument('--extra', default='', help='one: pid_control.py 에 더 넘길 인자, 예: --extra="--limit-ma 450,1000,700,450"')
@@ -467,7 +478,7 @@ def main():
         if a.step not in steps:
             sys.exit('단계 이름: ' + ', '.join(steps))
         s = dict(steps[a.step], real=a.real_payload)
-        if a.variant and a.variant not in VARIANTS and a.variant not in ('smc_rl', 'smc_rl_low'):
+        if a.variant and a.variant not in VARIANTS and a.variant not in ('smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low'):
             sys.exit('--variant 이름이 없다')
         run_step(s, load_progress(), a.yes, a.variant, a.T, shlex.split(a.extra))
     elif a.cmd == 'repeat':

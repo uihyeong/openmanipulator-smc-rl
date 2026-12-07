@@ -90,6 +90,17 @@ def smc_torque(q, dq, qd, vd, ad, lam, k4, k123, fb=(1.0, 1.0, 1.0, 1.0), decoup
     return tau, tau_r
 
 
+def sched_gains(gsched, gscale, t):
+    """--gain-csv 표에서 시각 t 의 행(마지막으로 지난 t_s)을 골라 관절별 배율을 곱한 (λ 4개, K4 4개, (K1,K2,K3) 4개).
+    8차 시뮬레이션처럼 0.1초 동안 같은 게인을 쓰다가 다음 행에서 한꺼번에 바꾼다."""
+    n = 0
+    while n + 1 < len(gsched) and gsched[n + 1][0] <= t + 1e-9:
+        n += 1
+    _, gl, g1, g2, g3, g4 = gsched[n]
+    return ([gscale[k] * gl for k in range(4)], [gscale[k] * g4 for k in range(4)],
+            [(gscale[k] * g1, gscale[k] * g2, gscale[k] * g3) for k in range(4)])
+
+
 def floats(s, n, name):
     v = [float(x) for x in s.split(',')]
     if len(v) != n:
@@ -117,6 +128,11 @@ def main():
                     help='SMC: joint1~4 경계층 폭 φ [rad/s]. 비우면 7차 설계 규칙 φ = 6·K2·주기 / (경로 위 M_ii 최솟값)')
     ap.add_argument('--k123', default='0,0,0',
                     help='SMC: K1, K2, K3 3개(네 관절 공통, 8차 고정 게인은 0,0,0) 또는 12개(관절별 K1,K2,K3 순서로 joint1∼4)')
+    ap.add_argument('--gain-csv', default='',
+                    help='SMC: 8차 강화학습이 0.1초마다 고른 게인 표 (rl_gains/rl_gains_<무게>g.csv, 열 t_s,lam,K1,K2,K3,K4). '
+                         '시각에 맞는 행을 골라 --gain-scale 을 곱해 쓴다. 주면 --lam, --k4, --k123 은 무시')
+    ap.add_argument('--gain-scale', default='0.1,0.2,0.3,1.0',
+                    help='--gain-csv 게인에 곱할 joint1∼4 배율 (시뮬레이션 고정 게인 100 → 9차 실제 완주 게인 10/20/30/100)')
     ap.add_argument('--smc-ki', default='0,0,0,0', help='SMC: joint1∼4 적분 게인 [N·m/(rad·s)] (0 이면 꺼짐, --i-max 로 제한)')
     ap.add_argument('--payload', type=float, default=0.0,
                     help='가상 물체 [kg] (0∼0.2). 물체 중력 토크를 모터 명령에서 뺀다. 제어기는 모른다')
@@ -171,6 +187,30 @@ def main():
     else:
         sys.exit('--k123 는 3개 또는 12개')
     smc_ki = floats(a.smc_ki, 4, '--smc-ki')
+    gsched = []     # (t_s, λ, K1, K2, K3, K4) 시뮬레이션 값, 시간순
+    gscale = floats(a.gain_scale, 4, '--gain-scale')
+    if a.gain_csv:
+        if a.ctrl != 'smc':
+            sys.exit('--gain-csv 는 --ctrl smc 에서만')
+        if (a.hold_before, a.T, a.hold_mid, a.hold_after, a.no_return) != (3.0, 3.0, 2.0, 2.0, False):
+            sys.exit('--gain-csv 표는 10차 원래 경로(움직이기 전 3초, 3초 가고 2초 머물고 3초 돌아와 2초)로 만들었다. '
+                     '--hold-before 3 --T 3 --hold-mid 2 --hold-after 2 로 돌린다')
+        with open(a.gain_csv, newline='') as f:
+            for r in csv.DictReader(f):
+                gsched.append(tuple(float(r[c]) for c in ('t_s', 'lam', 'K1', 'K2', 'K3', 'K4')))
+        ts = [g[0] for g in gsched]
+        if not gsched or ts[0] > 0 or any(b <= x for x, b in zip(ts, ts[1:])):
+            sys.exit('--gain-csv: t_s 가 0 에서 시작해 커져야 한다')
+        if any(not (10 <= g[1] <= 150 and 0 <= min(g[2:5]) and max(g[2:5]) <= 100 and 0 <= g[5] <= 250) for g in gsched):
+            sys.exit('--gain-csv: 게인이 8차 강화학습 범위 밖')
+        if not all(0 < x <= 1.0 for x in gscale):
+            sys.exit('--gain-scale 은 관절별 0 초과 1 이하')
+
+    def gains_at(t):
+        return sched_gains(gsched, gscale, t)
+
+    if gsched:
+        lam, k4, k123 = gains_at(0.0)
     if a.ctrl == 'pid' and (max(kp) > 20 or max(ki) > 20 or max(kd) > 1):
         sys.exit('게인이 너무 크다 (Kp, Ki ≤ 20, Kd ≤ 1)')
     if a.ctrl == 'smc' and (min(lam) <= 0 or max(lam) > 150 or min(k4) < 0 or max(k4) > 250
@@ -249,6 +289,8 @@ def main():
         print(f'SMC: ID {active}, λ {lam}, K4 {k4}, K1∼K3 {k123}, 결합 뺌 {a.decouple}, K2·sat {k2sat} N·m, φ {[round(x, 3) for x in phi]}  (0 자세 유효 Kp '
               + str([round(Mz[k][k] * lam[k] * k4[k], 2) for k in range(4)]) + ', 유효 Kd '
               + str([round(Mz[k][k] * (lam[k] + k4[k]), 3) for k in range(4)]) + ')')
+    if gsched:
+        print(f'강화학습 게인 표 {a.gain_csv}: {len(gsched)}행, 0.1초마다 바뀜, 관절 배율 {gscale}. 위 λ·K 는 0초 값')
     gains_txt = '' if a.ctrl == 'smc' else f'Kp {kp}, Ki {ki}, Kd {kd}, '
     print(f'{a.ctrl.upper()}: ID {active}, {gains_txt}속도 필터 {a.vel_filter}s, 게인 서서히 {a.gain_ramp}s(ID {sorted(no_ramp)} 제외), kt {a.kt}, 중력 보상 {not a.no_gravity}, 상한 {[int(x) for x in lim_ma]} mA')
     if a.ctrl == 'smc' and max(smc_ki) > 0:
@@ -365,6 +407,8 @@ def main():
                 dq_f = [dq_f[k] + alpha * (dq[k] - dq_f[k]) for k in range(4)]
             ramp = min(1.0, t / a.gain_ramp) if a.gain_ramp > 0 else 1.0
             fb = [1.0 if ARM_IDS[k] in no_ramp else ramp for k in range(4)]
+            if gsched:
+                lam, k4, k123 = gains_at(t)
             tau, g = torque_cmd(q, dq_f, qd, vd, ad, integ, fb)
             vp = payload_torque(q, t)
             tau = [tau[k] - vp[k] for k in range(4)]      # 가상 물체: 팔이 그만큼 무거워진 것과 같음
@@ -379,7 +423,9 @@ def main():
             rows.append([f'{t:.4f}'] + [f'{x:.5f}' for x in qd] + [f'{x:.5f}' for x in q]
                         + [f'{x:.4f}' for x in dq] + [f'{x * CURRENT_UNIT_MA:.1f}' for x in cur]
                         + [f'{x * CURRENT_UNIT_MA:.1f}' for x in goal_raw] + [f'{x:.4f}' for x in g]
-                        + [f'{x:.4f}' for x in vp])
+                        + [f'{x:.4f}' for x in vp]
+                        + ([f'{lam[k]:.3f}' for k in range(4)] + [f'{k4[k]:.3f}' for k in range(4)]
+                           + [f'{x:.4f}' for k in range(4) for x in k123[k]] if gsched else []))
 
             # 안전장치
             for k, i in enumerate(ARM_IDS):
@@ -411,7 +457,9 @@ def main():
               + [f'dq{j}' for j in range(1, 5)] + [f'I{j}_mA' for j in range(1, 5)]
               + [f'goal{j}_mA' for j in range(1, 5)]
               + [(f'R{j}' if a.ctrl == 'smc' else f'G{j}') for j in range(1, 5)]
-              + [f'V{j}' for j in range(1, 5)])      # V: 가상 물체 중력 토크 (모터 명령에서 뺀 값)
+              + [f'V{j}' for j in range(1, 5)]       # V: 가상 물체 중력 토크 (모터 명령에서 뺀 값)
+              + ([f'lam{j}' for j in range(1, 5)] + [f'K4_{j}' for j in range(1, 5)]
+                 + [f'K{i}_{j}' for j in range(1, 5) for i in (1, 2, 3)] if gsched else []))   # --gain-csv 로 쓴 게인
     with open(base + '.csv', 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(header)
