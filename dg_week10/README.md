@@ -3,6 +3,7 @@
 | 파일 | 내용 |
 |---|---|
 | `rl_gains_50g.csv` | 이동규 팀원이 10차 실제 로봇 경로(13초)와 물체 50 g으로 학습한 정책이 0.1초마다 고른 게인 130줄. 열은 t_s, lam, K1, K2, K3, K4 (시뮬레이션 값, 실제 로봇 배율 곱하기 전). 최의형 표(`rl_gains/rl_gains_50g.csv`)와 이름이 같아서 레포에서는 `rl_gains/rl_gains_dk_50g.csv`로 복사해 쓴다 |
+| `rl_gains_50g_J4_1000ep.csv` | 19:46에 받은 두 번째 표. 같은 13초 경로, 50 g. 이름으로 보아 손목(joint4)에 맞춰 1000 에피소드 학습한 것 (조건 확인 필요). 레포에서는 `rl_gains/rl_gains_dkj_50g.csv`로 복사해 쓴다. 시뮬레이션 기록은 오지 않았다 |
 | `Week10_FinalV2Results.mat` | 같은 시뮬레이션 기록: `GainLogs5`(위 CSV와 같음), `ErrorLogs5`(0.01초마다 관절 오차, rad), `TorqueLogs5`(토크, N·m), `FinalV2Table`(MATLAB table 객체, Python에서 못 읽음) |
 
 받은 파일에서 확인한 것:

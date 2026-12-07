@@ -1,0 +1,125 @@
+{
+ "args": {
+  "joints": "11,12,13,14",
+  "delta": "0.8,0.4,-0.5,0.6",
+  "T": 3.0,
+  "hold_before": 3.0,
+  "hold_mid": 2.0,
+  "hold_after": 2.0,
+  "no_return": false,
+  "ctrl": "smc",
+  "lam": "20,20,20,100",
+  "k4": "20,20,20,100",
+  "decouple": true,
+  "k2sat": "0,0,0,0",
+  "phi": "",
+  "k123": "0,0,0",
+  "gain_csv": "/home/sejong/openmanipulator-smc-rl/rl_gains/rl_gains_dkj_50g.csv",
+  "gain_scale": "0.1,0.2,0.3,1",
+  "k2_alpha": 0.5,
+  "smc_ki": "0,0,0,0",
+  "payload": 0.0,
+  "payload_start": null,
+  "payload_ramp": 0.5,
+  "tag": "E50dkj_smc_dkj_T3_2",
+  "kp": "3,3,3,1.5",
+  "ki": "2,2,2,1",
+  "kd": "0.1,0.1,0.1,0.05",
+  "i_max": 0.2,
+  "kt": 1.5,
+  "no_gravity": false,
+  "limit_ma": "450,900,650,450",
+  "err_guard": 0.15,
+  "vel_guard": 1.5,
+  "vel_err_guard": 0.8,
+  "vel_filter": 0.03,
+  "gain_ramp": 1.0,
+  "no_ramp": "12,13,14",
+  "period": 0.01,
+  "yes": true
+ },
+ "original": {
+  "11": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "12": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "13": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  },
+  "14": {
+   "operating_mode": 3,
+   "current_limit": 1193,
+   "torque_enable": 1
+  }
+ },
+ "q_start": [
+  -0.006135923151542766,
+  0.003067961575771161,
+  0.003067961575771161,
+  0.006135923151542766
+ ],
+ "reason": "\uc548\uc804\uc7a5\uce58: ID 14 t=9.38s \uc624\ucc28 -8.6\u00b0 \uc18d\ub3c4 -0.02 rad/s (\ubaa9\ud45c -0.37) \uac01\ub3c4 +0.502 rad",
+ "loop_dt_ms": {
+  "n": 938,
+  "mean": 9.999999546908375,
+  "min": 9.92357599989191,
+  "p50": 10.000005999700079,
+  "p99": 10.000326999943354,
+  "max": 10.076207000111026,
+  "over10": 50.2132196162047,
+  "over11": 0.0
+ },
+ "comm_ms": {
+  "n": 939,
+  "mean": 6.350917121404647,
+  "min": 6.1904899998808105,
+  "p50": 6.32077099999151,
+  "p99": 7.404382999993686,
+  "max": 7.6182930001778,
+  "over10": 0.0,
+  "over11": 0.0
+ },
+ "error_deg": {
+  "joint1": {
+   "mean_abs": 1.2207106845846951,
+   "max_abs": 2.615552334772206,
+   "final": -2.3107387877626087,
+   "moving_mean_abs": 1.6936580218345467,
+   "dcur_mean_ma": 0.2204690831556501,
+   "sat_ratio": 0.0
+  },
+  "joint2": {
+   "mean_abs": 2.6092931217131734,
+   "max_abs": 5.989700790297626,
+   "final": -5.989700790297626,
+   "moving_mean_abs": 2.8158134830293227,
+   "dcur_mean_ma": 3.36119402985073,
+   "sat_ratio": 0.0
+  },
+  "joint3": {
+   "mean_abs": 2.687578438174788,
+   "max_abs": 6.036110371703223,
+   "final": 5.685460201083158,
+   "moving_mean_abs": 2.712609297038504,
+   "dcur_mean_ma": 3.153624733475454,
+   "sat_ratio": 0.0
+  },
+  "joint4": {
+   "mean_abs": 0.7097397227784198,
+   "max_abs": 8.632755099236116,
+   "final": -8.632755099236116,
+   "moving_mean_abs": 1.3250921526865558,
+   "dcur_mean_ma": 0.8066098081023473,
+   "sat_ratio": 0.0
+  }
+ },
+ "mean4_deg": 1.8068304918127691
+}
