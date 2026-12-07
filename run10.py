@@ -105,10 +105,12 @@ def variant(name, payload):
                 rl_args(payload, table=DK_MEAN))
     if name == 'smc_dk_low':
         return (f'SMC 이동규 강화학습 평균 게인 x0.75 ({payload * 1000:.0f} g 값)', rl_args(payload, 0.75, DK_MEAN))
-    if name in ('smc_rlt', 'smc_rlt_low'):
-        sc = 1.0 if name == 'smc_rlt' else 0.75
-        csv_path = os.path.join(HERE, 'rl_gains', f'rl_gains_{int(round(payload * 1000))}g.csv')
-        return (f'SMC 강화학습 시간별 게인 ({payload * 1000:.0f} g 표, 0.1초마다 바뀜, 배율 x{sc:g})',
+    if name in ('smc_rlt', 'smc_rlt_low', 'smc_dkt', 'smc_dkt_low'):
+        sc = 0.75 if name.endswith('_low') else 1.0
+        dk = name.startswith('smc_dk')
+        csv_path = os.path.join(HERE, 'rl_gains', f'rl_gains_{"dk_" if dk else ""}{int(round(payload * 1000))}g.csv')
+        who = '이동규 10차' if dk else '최의형 8차'
+        return (f'SMC {who} 강화학습 시간별 게인 ({payload * 1000:.0f} g 표, 0.1초마다 바뀜, 배율 x{sc:g})',
                 ['--ctrl', 'smc', '--gain-csv', csv_path,
                  '--gain-scale', ','.join(f'{sc * x / SIM_FIXED:g}' for x in REAL_FIXED), '--decouple'])
     return VARIANTS[name]
@@ -133,6 +135,8 @@ FB_RLT = [('again', None, '같은 설정 한 번 더'),
           ('smc_rlt_low', None, '강화학습 시간별 게인을 0.75배로')]   # 게인 표가 3초 경로용이라 6초 플랜 B 는 없음
 FB_DK = [('again', None, '같은 설정 한 번 더'),
          ('smc_dk_low', None, '이동규 강화학습 게인을 0.75배로')]
+FB_DKT = [('again', None, '같은 설정 한 번 더'),
+          ('smc_dkt_low', None, '이동규 10차 시간별 게인을 0.75배로')]
 FB_K2 = [('again', None, '같은 설정 한 번 더'),
          ('smc', 6.0, '강건항 빼고 6초 (강건항 탓인지 가르기)')]
 
@@ -164,6 +168,7 @@ def extra_steps(p):
         S('E100rlt', 0.1, 'smc_rlt', 3.0, FB_RLT, '강화학습 시간별 게인 (시뮬레이션 100 g)'),
         S('E0dk', 0.0, 'smc_dk', 3.0, FB_DK, '이동규 강화학습이 0 g 에서 고른 평균 게인 (K2 13∼14, K4 약 80)'),
         S('E50dk', 0.05, 'smc_dk', 3.0, FB_DK, '이동규 강화학습 0 g 과 100 g 평균 게인의 중간'),
+        S('E50dkt', 0.05, 'smc_dkt', 3.0, FB_DKT, '이동규 10차 강화학습이 이 경로 50 g 에서 0.1초마다 고른 게인 (dg_week10)'),
         S(f'E{t}k2', p, 'smc_k2', 6.0, FB_K2, '7차 강건항, 6초 경로 (9차에서 3초는 정지)'),
         S(f'E{t}p6', p, 'pid', 6.0, FB_PID, '위 6초 실행과 비교할 PID 6초'),
     ]
@@ -474,7 +479,7 @@ def main():
     ap.add_argument('--redo', action='store_true', help='이미 끝난 단계도 다시')
     ap.add_argument('--payload', type=float, default=0.1, help='extra 에 쓸 물체 [kg] (main 에서 100 g 이 안 되면 0.05)')
     ap.add_argument('--real-payload', action='store_true', help='가상 물체 대신 실제 물체를 집게에 달고 함 (--payload 를 안 넘김)')
-    ap.add_argument('--variant', help='one: 설정 이름 (' + ', '.join(list(VARIANTS) + ['smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low', 'smc_dk', 'smc_dk_low']) + ')')
+    ap.add_argument('--variant', help='one: 설정 이름 (' + ', '.join(list(VARIANTS) + ['smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low', 'smc_dk', 'smc_dk_low', 'smc_dkt', 'smc_dkt_low']) + ')')
     ap.add_argument('--T', type=float, help='one: 경로 시간 [s]')
     ap.add_argument('--n', type=int, default=2, help='repeat: 반복 횟수')
     ap.add_argument('--extra', default='', help='one: pid_control.py 에 더 넘길 인자, 예: --extra="--limit-ma 450,1000,700,450"')
@@ -497,7 +502,7 @@ def main():
         if a.step not in steps:
             sys.exit('단계 이름: ' + ', '.join(steps))
         s = dict(steps[a.step], real=a.real_payload)
-        if a.variant and a.variant not in VARIANTS and a.variant not in ('smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low', 'smc_dk', 'smc_dk_low'):
+        if a.variant and a.variant not in VARIANTS and a.variant not in ('smc_rl', 'smc_rl_low', 'smc_rlt', 'smc_rlt_low', 'smc_dk', 'smc_dk_low', 'smc_dkt', 'smc_dkt_low'):
             sys.exit('--variant 이름이 없다')
         run_step(s, load_progress(), a.yes, a.variant, a.T, shlex.split(a.extra))
     elif a.cmd == 'repeat':
