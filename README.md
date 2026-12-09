@@ -2,6 +2,10 @@
 
 시뮬레이션(MATLAB)에서 비교한 PID, SMC, 강화학습 게인 조절 SMC를 실제 OpenMANIPULATOR-X로 옮기기 위한 작업 폴더다.
 
+<img src="figures/real_robot_50g.gif" width="270" alt="집게에 약 50 g 물체를 단 실제 OpenMANIPULATOR-X 동작">
+
+실제 로봇 동작. 집게에 약 50 g 물체(AA 건전지 2개)를 달았다.
+
 | 파일 | 내용 |
 |---|---|
 | `CLAUDE.md` | 9차 작업 인수인계 문서 (계획, 절차, Dynamixel 메모, 보고서 규칙) |
@@ -17,6 +21,7 @@
 | `rl_gains/` | 8차 강화학습이 10차 경로에서 0.1초마다 고른 게인 표 (무게별 CSV, `pid_control.py --gain-csv`)와 만든 MATLAB 스크립트 |
 | `dg_week8/` | 이동규 8차 DDPG 에이전트 (기록용, 10차 실험에는 쓰지 않음) |
 | `10차_실험_안내.md` | 10차 실험 안내 (가상 물체, 단계, 플랜 B, 기록할 것) |
+| `figures/real_robot_50g.gif` | 약 50 g 물체를 단 실제 로봇 동작 영상 (12.8초, 270×480) |
 | `9차_기록.md`, `logs/` | 9차 실험 기록과 실행 기록(CSV, 설정 JSON) |
 | `발표_대본.md` | 최종성과보고 발표 대본 (PPT 13장, 약 6분, 읽는 그대로 적음) |
 | `dynamics_check.txt`, `smc_check.txt`, `export_smc_check.m` | 위 두 파일의 MATLAB 검증값과 그것을 만든 스크립트 |
